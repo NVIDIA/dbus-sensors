@@ -107,12 +107,16 @@ int NVMeMIStatus::getNVMeInfo(int bus, uint8_t addr, std::vector<uint8_t>& resp)
         return -1;
     }
 
-    /* Issue the NVMe MI basic command */
-    resp.reserve(UINT8_MAX + 1);
+    /* Issue the NVMe MI basic command.
+     * i2c_smbus_read_block_data writes `size` payload bytes to values[0..].
+     * reserve() does not change size(), so operator[] on resp[1]/resp[2]
+     * SIGABRTs under libstdc++ assertions (nvmestatus boot crash-loop on
+     * LP30 when 0x6a ACKs). Need >= 3 bytes for the health fields below. */
     // Read NVM Subsystem Health Status data from NVMe M2 drive
     // If command success, M2 drive present
     // If 5th bit of data 1 is not set, drive fault occured
     // If all bits of data 2 is not set, Predictive failure occured
+    resp.assign(UINT8_MAX + 1, 0);
     size = i2c_smbus_read_block_data(dev, statusCmd, resp.data());
     if (size < 0)
     {
@@ -128,6 +132,12 @@ int NVMeMIStatus::getNVMeInfo(int bus, uint8_t addr, std::vector<uint8_t>& resp)
         close(dev);
         return -1;
     }
+    if (size < 3)
+    {
+        close(dev);
+        return -1;
+    }
+    resp.resize(static_cast<size_t>(size));
 
     close(dev);
 
@@ -153,7 +163,7 @@ void NVMeMIStatus::monitor()
         int32_t statusMask = nvmeDriveFaultMask;
         int32_t statusFailure = nvmeDriveFailureStatus;
         int ret = getNVMeInfo(busId, nvmeAddress, resp);
-        if (ret >= 0)
+        if (ret >= 0 && resp.size() >= 3)
         {
             sdbusplus::xyz::openbmc_project::Inventory::server::Item::present(
                 true);
