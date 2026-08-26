@@ -42,10 +42,11 @@ NVMeSensor::NVMeSensor(sdbusplus::asio::object_server& objectServer,
                        const std::string& sensorName,
                        std::vector<thresholds::Threshold>&& thresholdsIn,
                        const std::string& sensorConfiguration,
-                       const int busNumber, const uint8_t slaveAddr) :
+                       const int busNumber, const uint8_t slaveAddr,
+                       PowerState readState) :
     Sensor(escapeName(sensorName), std::move(thresholdsIn), sensorConfiguration,
            NVMeSensor::sensorType, false, false, maxReading, minReading, conn,
-           PowerState::on),
+           readState),
     bus(busNumber), address(slaveAddr), objServer(objectServer)
 {
     if (bus < 0)
