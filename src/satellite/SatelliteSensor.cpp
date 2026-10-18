@@ -148,14 +148,15 @@ SatelliteSensor::SatelliteSensor(
     std::vector<thresholds::Threshold>&& thresholdData, uint8_t busId,
     uint8_t addr, uint16_t offset, uint16_t staleOffset, size_t staleBit,
     std::string& sensorType, std::string& valueType, size_t pollTime,
-    double minVal, double maxVal, const PowerState powerState) :
+    double minVal, double maxVal, const PowerState powerState,
+    std::chrono::milliseconds shmStaleTimeout) :
     Sensor(escapeName(sensorName), std::move(thresholdData),
            sensorConfiguration, objType, false, false, maxVal, minVal, conn,
            powerState),
     name(escapeName(sensorName)), busId(busId), addr(addr), offset(offset),
     staleOffset(staleOffset), staleBit(staleBit), sensorType(sensorType),
-    valueType(valueType), objectServer(objectServer), waitTimer(io),
-    pollRate(pollTime)
+    valueType(valueType), shmStaleTimeout(shmStaleTimeout),
+    objectServer(objectServer), waitTimer(io), pollRate(pollTime)
 {
     invalidLogInterval = std::max<size_t>(1, invalidLogReminderSec / pollRate);
     // make the string to lowercase for Dbus sensor type
@@ -449,7 +450,8 @@ int SatelliteSensor::readShmData(double* data) const
     }
 
     vhmc_shm::SensorRecord rec{};
-    vhmc_shm::SensorError err = vhmcShmReader().readSensor(offset, rec);
+    vhmc_shm::SensorError err =
+        vhmcShmReader().readSensor(offset, rec, shmStaleTimeout);
     if (err != vhmc_shm::SensorError::Success)
     {
         return static_cast<int>(err);
@@ -727,6 +729,8 @@ static void onConfiguration(
             double maxVal;
             uint16_t staleOffset = 0;
             size_t staleBit = 0;
+            std::chrono::milliseconds shmStaleTimeout =
+                vhmc_shm::defaultStaleTimeout;
             try
             {
                 const auto& cfg = entry.second;
@@ -771,6 +775,17 @@ static void onConfiguration(
                     staleOffset = stale.offset;
                     staleBit = stale.bit;
                 }
+                else
+                {
+                    // Optional; absent keeps the 10 s default and 0
+                    // disables the check.
+                    auto staleIt = cfg.find("ShmStaleTimeoutMs");
+                    if (staleIt != cfg.end())
+                    {
+                        shmStaleTimeout = std::chrono::milliseconds(std::visit(
+                            VariantToUnsignedIntVisitor(), staleIt->second));
+                    }
+                }
                 if constexpr (debug)
                 {
                     lg2::info(
@@ -812,7 +827,7 @@ static void onConfiguration(
                 dbusConnection, io, name, pathPair.first, objectType,
                 objectServer, std::move(sensorThresholds), busId, addr, off,
                 staleOffset, staleBit, sensorType, valueType, rate, minVal,
-                maxVal, pwrState);
+                maxVal, pwrState, shmStaleTimeout);
 
             sensor->init();
         }

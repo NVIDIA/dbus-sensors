@@ -27,6 +27,7 @@
 
 using vhmc_shm::alignUp;
 using vhmc_shm::readyMagic;
+using vhmc_shm::RecordFreshness;
 using vhmc_shm::SensorDataType;
 using vhmc_shm::SensorError;
 using vhmc_shm::SensorRecord;
@@ -508,4 +509,95 @@ TEST_F(ShmFile, replacedFileRemaps)
     ASSERT_EQ(reader.readSensor(0, rec), SensorError::Success);
     EXPECT_EQ(reader.currentEpoch(), 5U);
     EXPECT_DOUBLE_EQ(rec.value.dVal, 9.0);
+}
+
+TEST(vHMCShmReader, freshnessPolicy)
+{
+    using clock = std::chrono::steady_clock;
+    using std::chrono::milliseconds;
+    const clock::time_point t0{};
+    const milliseconds timeout{10000};
+    RecordFreshness f;
+
+    // First observation is never stale, however old its wall-clock stamp.
+    EXPECT_FALSE(f.isStale(2, 1, timeout, t0));
+    EXPECT_FALSE(f.isStale(2, 1, timeout, t0 + milliseconds{10000}));
+    EXPECT_TRUE(f.isStale(2, 1, timeout, t0 + milliseconds{10001}));
+
+    // Any change (seq or stamp) restarts the age.
+    EXPECT_FALSE(f.isStale(4, 1, timeout, t0 + milliseconds{20000}));
+    EXPECT_FALSE(f.isStale(4, 1, timeout, t0 + milliseconds{30000}));
+    EXPECT_FALSE(f.isStale(4, 2, timeout, t0 + milliseconds{30001}));
+    EXPECT_TRUE(f.isStale(4, 2, timeout, t0 + milliseconds{40002}));
+
+    // A zero timeout disables the check.
+    EXPECT_FALSE(f.isStale(4, 2, milliseconds{0}, t0 + milliseconds{99999}));
+}
+
+// A writer that keeps its lock but stops rewriting records (hung D-Bus call,
+// SIGSTOP, frozen cgroup) must not keep its last values valid.
+TEST_F(ShmFile, unchangedRecordGoesStaleAndRecovers)
+{
+    using std::chrono::milliseconds;
+    const milliseconds timeout{50};
+    seqlockWrite(&records[0], SensorDataType::Double, 1.0, 1);
+    vHMCShmReader reader(path.string());
+    SensorRecord rec{};
+    ASSERT_EQ(reader.readSensor(0, rec, timeout), SensorError::Success);
+
+    std::this_thread::sleep_for(milliseconds{80});
+    EXPECT_EQ(reader.readSensor(0, rec, timeout), SensorError::Stale);
+    // Still holding the lock with a ready header: only age reveals it.
+    EXPECT_EQ(header->magicCookie.load(std::memory_order_acquire), readyMagic);
+
+    seqlockWrite(&records[0], SensorDataType::Double, 2.0, 1);
+    ASSERT_EQ(reader.readSensor(0, rec, timeout), SensorError::Success);
+    EXPECT_DOUBLE_EQ(rec.value.dVal, 2.0);
+}
+
+// Freshness is change-based, not a wall-clock comparison: a record the writer
+// keeps rewriting stays valid even if its stamp is far in the past (the clock
+// was stepped back, or the container set it).
+TEST_F(ShmFile, refreshedRecordWithOldStampIsNotStale)
+{
+    using std::chrono::milliseconds;
+    const milliseconds timeout{50};
+    vHMCShmReader reader(path.string());
+    SensorRecord rec{};
+    for (int i = 0; i < 4; ++i)
+    {
+        seqlockWrite(&records[0], SensorDataType::Double, 1.0, 1);
+        records[0].lastUpdated = 1; // 1970
+        ASSERT_EQ(reader.readSensor(0, rec, timeout), SensorError::Success);
+        std::this_thread::sleep_for(milliseconds{30});
+    }
+}
+
+TEST_F(ShmFile, zeroStaleTimeoutDisablesCheck)
+{
+    using std::chrono::milliseconds;
+    seqlockWrite(&records[0], SensorDataType::Double, 1.0, 1);
+    vHMCShmReader reader(path.string());
+    SensorRecord rec{};
+    ASSERT_EQ(reader.readSensor(0, rec, milliseconds{0}), SensorError::Success);
+    std::this_thread::sleep_for(milliseconds{20});
+    EXPECT_EQ(reader.readSensor(0, rec, milliseconds{0}), SensorError::Success);
+}
+
+TEST_F(ShmFile, writerRestartClearsStaleness)
+{
+    using std::chrono::milliseconds;
+    const milliseconds timeout{50};
+    seqlockWrite(&records[0], SensorDataType::Double, 1.0, 1);
+    vHMCShmReader reader(path.string());
+    SensorRecord rec{};
+    ASSERT_EQ(reader.readSensor(0, rec, timeout), SensorError::Success);
+    std::this_thread::sleep_for(milliseconds{80});
+    ASSERT_EQ(reader.readSensor(0, rec, timeout), SensorError::Stale);
+
+    createReadyFile(testRecordCount, 7);
+    seqlockWrite(&records[0], SensorDataType::Double, 3.0, 1);
+    ASSERT_EQ(reader.readSensor(0, rec, timeout), SensorError::Success);
+    EXPECT_EQ(reader.currentEpoch(), 7U);
+    EXPECT_DOUBLE_EQ(rec.value.dVal, 3.0);
 }

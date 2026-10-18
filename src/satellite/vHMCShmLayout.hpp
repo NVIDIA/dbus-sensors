@@ -50,6 +50,9 @@ enum class SensorError : int32_t
     InvalidSensorId = -3,
     ReadContention = -4,
     SensorNoData = -5,
+    // Reader-side only (not part of the shared layout): the record has not
+    // been rewritten by the writer within the configured stale timeout.
+    Stale = -6,
 };
 
 inline const char* sensorErrorToString(SensorError err)
@@ -68,6 +71,8 @@ inline const char* sensorErrorToString(SensorError err)
             return "Read contention (retries exhausted)";
         case SensorError::SensorNoData:
             return "No data available";
+        case SensorError::Stale:
+            return "Stale (writer stopped refreshing the record)";
         default:
             return "Unknown error";
     }

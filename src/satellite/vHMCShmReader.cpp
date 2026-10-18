@@ -64,6 +64,7 @@ void vHMCShmReader::unmap()
     records = nullptr;
     mapSize = 0;
     mappedEpoch = 0;
+    freshness.clear();
 }
 
 void vHMCShmReader::maybeLogWriterWait()
@@ -235,6 +236,7 @@ bool vHMCShmReader::tryMap()
     mappedEpoch = hdr->epoch.load(std::memory_order_acquire);
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
     records = reinterpret_cast<SensorRecord*>(mapBase + recordsStart);
+    freshness.assign(count, RecordFreshness{});
     seenWriter = true;
     return true;
 }
@@ -293,7 +295,8 @@ bool vHMCShmReader::ensureMapped()
     return true;
 }
 
-SensorError vHMCShmReader::readSensor(SensorId id, SensorRecord& outRecord)
+SensorError vHMCShmReader::readSensor(SensorId id, SensorRecord& outRecord,
+                                      std::chrono::milliseconds staleTimeout)
 {
     if (!ensureMapped())
     {
@@ -318,6 +321,17 @@ SensorError vHMCShmReader::readSensor(SensorId id, SensorRecord& outRecord)
     if (outRecord.type == SensorDataType::None || outRecord.lastUpdated == 0)
     {
         return SensorError::SensorNoData;
+    }
+
+    // The writer holds its lock for its whole life, so the lock and epoch
+    // checks in ensureMapped() cannot see a writer that is alive but stuck.
+    // seqlockRead() stored the stable seq in outRecord.seqAtom.
+    if (id < freshness.size() &&
+        freshness[id].isStale(outRecord.seqAtom.load(std::memory_order_relaxed),
+                              outRecord.lastUpdated, staleTimeout,
+                              std::chrono::steady_clock::now()))
+    {
+        return SensorError::Stale;
     }
 
     return SensorError::Success;

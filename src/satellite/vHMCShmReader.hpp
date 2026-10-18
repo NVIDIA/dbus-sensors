@@ -15,11 +15,50 @@
 #include <chrono>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace vhmc_shm
 {
 
 inline constexpr std::chrono::milliseconds mapRetryInterval{500};
+
+// The writer rewrites every configured record on each poll (1 s), with
+// available=0 when its own source read fails, so a record that has not
+// changed for this long belongs to a writer that still holds its lock but has
+// stopped making progress (a hung D-Bus call, SIGSTOP, a frozen cgroup). Same
+// default as the POC vhmc-shm-reader (UnavailableThresholdMs).
+inline constexpr std::chrono::milliseconds defaultStaleTimeout{10000};
+
+// Change-based staleness for one record. Only compares the writer's own
+// fields for change (seq, lastUpdated) and measures age on the reader's
+// steady_clock, so a wall-clock step on the host or in the container (which
+// keeps CAP_SYS_TIME) can neither fake nor hide staleness. Tested directly so
+// the reader does not grow a fake clock.
+class RecordFreshness
+{
+    uint32_t lastSeq = 0;
+    uint64_t lastStamp = 0;
+    std::chrono::steady_clock::time_point lastChange;
+    bool seen = false;
+
+  public:
+    // True once the record is unchanged for longer than timeout. A zero or
+    // negative timeout disables the check.
+    bool isStale(uint32_t seq, uint64_t stamp,
+                 std::chrono::milliseconds timeout,
+                 std::chrono::steady_clock::time_point now)
+    {
+        if (!seen || seq != lastSeq || stamp != lastStamp)
+        {
+            seen = true;
+            lastSeq = seq;
+            lastStamp = stamp;
+            lastChange = now;
+            return false;
+        }
+        return timeout.count() > 0 && now - lastChange > timeout;
+    }
+};
 inline constexpr std::chrono::seconds writerWaitLogAfter{60};
 inline constexpr std::chrono::seconds writerWaitLogEvery{600};
 
@@ -58,6 +97,8 @@ class vHMCShmReader
     std::chrono::steady_clock::time_point waitUnreadySince;
     std::chrono::steady_clock::time_point lastWaitLog;
     std::string shmPath;
+    // One entry per mapped record; reset whenever the file is (re)mapped.
+    std::vector<RecordFreshness> freshness;
 
     void unmap();
     bool tryMap();
@@ -73,7 +114,11 @@ class vHMCShmReader
     vHMCShmReader(vHMCShmReader&&) = delete;
     vHMCShmReader& operator=(vHMCShmReader&&) = delete;
 
-    SensorError readSensor(SensorId id, SensorRecord& outRecord);
+    // staleTimeout: return SensorError::Stale once the record has not been
+    // rewritten for this long; zero disables the check.
+    SensorError readSensor(
+        SensorId id, SensorRecord& outRecord,
+        std::chrono::milliseconds staleTimeout = defaultStaleTimeout);
     bool hasSeenWriter() const;
     uint32_t currentEpoch() const;
 };

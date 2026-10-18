@@ -26,6 +26,7 @@
 #include <sdbusplus/asio/object_server.hpp>
 #include <sensor.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -52,7 +53,8 @@ struct SatelliteSensor : public Sensor
         std::vector<thresholds::Threshold>&& thresholdData, uint8_t busId,
         uint8_t addr, uint16_t offset, uint16_t staleOffset, size_t staleBit,
         std::string& sensorType, std::string& valueType, size_t pollTime,
-        double minVal, double maxVal, PowerState powerState);
+        double minVal, double maxVal, PowerState powerState,
+        std::chrono::milliseconds shmStaleTimeout);
     ~SatelliteSensor() override;
 
     void checkThresholds() override;
@@ -74,6 +76,9 @@ struct SatelliteSensor : public Sensor
     std::string sensorType;
     std::string valueType;
     uint invalidReadCount = 0;
+    // SHM only: report the record stale once the vHMC writer has not
+    // rewritten it for this long (0 disables). EM "ShmStaleTimeoutMs".
+    std::chrono::milliseconds shmStaleTimeout;
     // Reminder interval for the "still invalid" log line, in seconds. The
     // per-sensor read count threshold is derived from this and the sensor's
     // poll rate so the cadence is independent of pollRate and sensor count.
