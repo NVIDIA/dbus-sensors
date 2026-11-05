@@ -37,8 +37,10 @@
 #include <iostream>
 #include <memory>
 #include <ostream>
+#include <set>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -76,7 +78,8 @@ void createSensors(
     sdbusplus::asio::object_server& objectServer,
     boost::container::flat_map<
         std::string, std::shared_ptr<DiscreteLeakDetectSensor>>& sensors,
-    std::shared_ptr<sdbusplus::asio::connection>& dbusConnection)
+    std::shared_ptr<sdbusplus::asio::connection>& dbusConnection,
+    boost::asio::steady_timer& pruneTimer)
 {
     if (!dbusConnection)
     {
@@ -85,7 +88,7 @@ void createSensors(
     }
 
     dbusConnection->async_method_call(
-        [&bus, &io, &objectServer, &dbusConnection, &sensors](
+        [&bus, &io, &objectServer, &dbusConnection, &sensors, &pruneTimer](
             boost::system::error_code ec, const ManagedObjectType& resp) {
             if (ec)
             {
@@ -180,6 +183,13 @@ void createSensors(
                     }
                 }
             }
+            std::set<std::string> live;
+            for (const auto& [sensorName, sensor] : sensors)
+            {
+                live.insert(sensorName);
+            }
+            schedulePruneOrphanLeakLatches(pruneTimer, live,
+                                           discreteLeakLatchOwner);
         },
         entityManagerName, "/xyz/openbmc_project/inventory",
         "org.freedesktop.DBus.ObjectManager", "GetManagedObjects");
@@ -205,8 +215,11 @@ int main()
 
     auto bus = sdbusplus::bus::new_default();
 
+    boost::asio::steady_timer pruneTimer(io);
+
     boost::asio::post(io, [&]() {
-        createSensors(bus, io, objectServer, leakSensors, systemBus);
+        createSensors(bus, io, objectServer, leakSensors, systemBus,
+                      pruneTimer);
     });
 
     boost::asio::steady_timer configTimer(io);
@@ -226,7 +239,8 @@ int main()
                     std::cerr << "timer error\n";
                     return;
                 }
-                createSensors(bus, io, objectServer, leakSensors, systemBus);
+                createSensors(bus, io, objectServer, leakSensors, systemBus,
+                              pruneTimer);
                 if (leakSensors.empty())
                 {
                     std::cout << "Configuration not detected\n";
