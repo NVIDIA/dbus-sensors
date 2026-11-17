@@ -40,6 +40,14 @@ namespace fs = std::filesystem;
 // NVMe Status command
 const static constexpr size_t nvmeStatusCmd = 0x00;
 
+// NVMe-MI Basic Management response layout: byte 0 is the length, byte 1
+// holds the drive fault flags, byte 2 holds the predictive failure status.
+const static constexpr size_t nvmeDriveFaultByte = 1;
+const static constexpr size_t nvmePredictiveFailureByte = 2;
+// Shortest response that still contains every byte decoded above.
+const static constexpr size_t nvmeMinStatusRespLen =
+    nvmePredictiveFailureByte + 1;
+
 // Drive Fault bit masks
 const static constexpr size_t nvmeDriveFaultMask = 0x20;
 const static constexpr size_t nvmeDriveFailureStatus = 0x00;
@@ -109,9 +117,9 @@ int NVMeMIStatus::getNVMeInfo(int bus, uint8_t addr, std::vector<uint8_t>& resp)
 
     /* Issue the NVMe MI basic command.
      * i2c_smbus_read_block_data writes `size` payload bytes to values[0..].
-     * reserve() does not change size(), so operator[] on resp[1]/resp[2]
+     * reserve() does not change size(), so indexing the health bytes
      * SIGABRTs under libstdc++ assertions (nvmestatus boot crash-loop on
-     * LP30 when 0x6a ACKs). Need >= 3 bytes for the health fields below. */
+     * LP30 when 0x6a ACKs). Need nvmeMinStatusRespLen bytes to decode them. */
     // Read NVM Subsystem Health Status data from NVMe M2 drive
     // If command success, M2 drive present
     // If 5th bit of data 1 is not set, drive fault occured
@@ -132,7 +140,7 @@ int NVMeMIStatus::getNVMeInfo(int bus, uint8_t addr, std::vector<uint8_t>& resp)
         close(dev);
         return -1;
     }
-    if (size < 3)
+    if (static_cast<size_t>(size) < nvmeMinStatusRespLen)
     {
         close(dev);
         return -1;
@@ -163,11 +171,11 @@ void NVMeMIStatus::monitor()
         int32_t statusMask = nvmeDriveFaultMask;
         int32_t statusFailure = nvmeDriveFailureStatus;
         int ret = getNVMeInfo(busId, nvmeAddress, resp);
-        if (ret >= 0 && resp.size() >= 3)
+        if (ret >= 0 && resp.size() >= nvmeMinStatusRespLen)
         {
             sdbusplus::xyz::openbmc_project::Inventory::server::Item::present(
                 true);
-            if ((resp[1] & statusMask) == 0)
+            if ((resp[nvmeDriveFaultByte] & statusMask) == 0)
             {
                 sdbusplus::xyz::openbmc_project::State::Decorator::server::
                     OperationalStatus::state(
@@ -181,7 +189,7 @@ void NVMeMIStatus::monitor()
                         sdbusplus::xyz::openbmc_project::State::Decorator::
                             server::OperationalStatus::StateType::None);
             }
-            if (resp[2] == statusFailure)
+            if (resp[nvmePredictiveFailureByte] == statusFailure)
             {
                 sdbusplus::xyz::openbmc_project::State::Decorator::server::
                     OperationalStatus::functional(false);
