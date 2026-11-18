@@ -28,6 +28,7 @@
 #include <exception>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
@@ -435,9 +436,20 @@ void MCTPDDevice::performDiscovery()
             "INTERFACE", self->interface);
         info("Calling LearnEndpoint for {INTERFACE} with EID {EID}",
              "INTERFACE", self->interface, "EID", eid);
+        std::vector<uint8_t> address;
+        try
+        {
+            address = self->getPhysicalAddress();
+        }
+        catch (const std::system_error& ex)
+        {
+            warning("Cannot resolve physical address for {INTERFACE}: {ERROR}",
+                    "INTERFACE", self->interface, "ERROR", ex.what());
+            return;
+        }
         self->connection->async_method_call(callback, mctpdBusName, path,
                                             mctpdControlInterface, dbusMethod,
-                                            self->physaddr);
+                                            address);
     };
 
     const uint8_t eid = this->endpoint->eid();
@@ -985,6 +997,19 @@ void MCTPDDevice::setup(
     std::function<void(const std::error_code& ec,
                        const std::shared_ptr<MCTPEndpoint>& ep)>&& added)
 {
+    std::vector<uint8_t> address;
+    try
+    {
+        address = getPhysicalAddress();
+    }
+    catch (const std::system_error& ex)
+    {
+        debug("Cannot resolve physical address for {INTERFACE}: {ERROR}",
+              "INTERFACE", interface, "ERROR", ex.what());
+        added(ex.code(), {});
+        return;
+    }
+
     // Use a lambda to separate state validation from business logic,
     // where the business logic for a successful setup() is encoded in
     // MctpdDevice::finaliseEndpoint()
@@ -1020,7 +1045,7 @@ void MCTPDDevice::setup(
         connection->async_method_call(
             onSetup, mctpdBusName,
             mctpdControlPath + std::string("/interfaces/") + interface,
-            mctpdControlInterface, "AssignEndpointStatic", physaddr,
+            mctpdControlInterface, "AssignEndpointStatic", address,
             staticEID.value(),
             static_cast<uint8_t>(bridgePoolStartEid.value_or(0)),
             ignoreEids.value_or(std::vector<uint8_t>{}),
@@ -1031,7 +1056,7 @@ void MCTPDDevice::setup(
         connection->async_method_call(
             onSetup, mctpdBusName,
             mctpdControlPath + std::string("/interfaces/") + interface,
-            mctpdControlInterface, "AssignEndpoint", physaddr);
+            mctpdControlInterface, "AssignEndpoint", address);
     }
 }
 
@@ -2772,6 +2797,66 @@ std::shared_ptr<XROTMCTPDDevice> XROTMCTPDDevice::from(
 }
 
 /* MCTP PCIe */
+std::vector<uint8_t> PCIeMCTPDDevice::formatPhysicalAddress(
+    const std::vector<uint8_t>& bdf, std::size_t addressLength)
+{
+    if (bdf.size() != 2)
+    {
+        throw std::system_error(
+            std::make_error_code(std::errc::invalid_argument),
+            "PCIe BDF must contain two bytes");
+    }
+    if (addressLength == 2)
+    {
+        // aspeed-mctp-ctrl derives the routing type from the BDF itself.
+        return bdf;
+    }
+    if (addressLength != 3)
+    {
+        throw std::system_error(
+            std::make_error_code(std::errc::operation_not_supported),
+            "Unsupported PCIe physical address length: " +
+                std::to_string(addressLength));
+    }
+
+    // The three-byte binding requires an explicit routing type. Preserve the
+    // routing selection used by aspeed-mctp-ctrl for the same BDF.
+    constexpr uint8_t routeToRootComplex = 0x00;
+    constexpr uint8_t routeById = 0x02;
+    constexpr uint8_t broadcastFromRootComplex = 0x03;
+    uint8_t routingType = routeById;
+    if (bdf[0] == 0x00 && bdf[1] == 0x00)
+    {
+        routingType = routeToRootComplex;
+    }
+    else if (bdf[0] == 0xff && bdf[1] == 0xff)
+    {
+        routingType = broadcastFromRootComplex;
+    }
+    return {routingType, bdf[0], bdf[1]};
+}
+
+std::vector<uint8_t> PCIeMCTPDDevice::getPhysicalAddress() const
+{
+    const auto path =
+        std::filesystem::path("/sys/class/net") / interface / "addr_len";
+    std::ifstream addressLengthFile(path);
+    if (!addressLengthFile.is_open())
+    {
+        throw std::system_error(std::make_error_code(std::errc::no_such_device),
+                                "Cannot open " + path.string());
+    }
+
+    std::size_t addressLength = 0;
+    if (!(addressLengthFile >> addressLength))
+    {
+        throw std::system_error(
+            std::make_error_code(std::errc::invalid_argument),
+            "Cannot read " + path.string());
+    }
+    return formatPhysicalAddress(physaddr, addressLength);
+}
+
 std::optional<SensorBaseConfigMap> PCIeMCTPDDevice::match(
     const SensorData& config)
 {
@@ -2790,12 +2875,11 @@ bool PCIeMCTPDDevice::match(const std::set<std::string>& interfaces)
 
 /*
  * Parse a PCIe BDF string of the form "[domain:]bus:device.function"
- * (e.g. "0000:01:00.0" or "01:00.0") into the 2-byte physical address
- * { bus, devfn } that the kernel mctp-pcie binding uses for routing
- * (matches the "address bb:df" column in `mctp link show`).
+ * (e.g. "0000:01:00.0" or "01:00.0") into the 2-byte BDF { bus, devfn }.
+ * getPhysicalAddress() encodes this BDF for the interface's kernel binding
+ * when a discovery request is sent.
  *
- * The PCIe domain is parsed but ignored: the link layer address is only
- * the requester ID (bus:devfn).
+ * The PCIe domain is parsed but ignored: the BDF encodes only bus:devfn.
  */
 static unsigned int parsePcieBdfHexField(std::string_view field,
                                          const std::string& bdf)

@@ -451,6 +451,13 @@ class MCTPDDevice :
     const std::vector<uint8_t> physaddr;
     std::shared_ptr<MCTPDEndpoint> endpoint;
 
+    // Keep the configured address stable for device identity, while allowing
+    // transports to encode the address required by their kernel binding.
+    virtual std::vector<uint8_t> getPhysicalAddress() const
+    {
+        return physaddr;
+    }
+
     // Callback to request setup through the reactor
     std::function<void(const std::shared_ptr<MCTPDDevice>&)>
         requestSetupCallback;
@@ -798,5 +805,9 @@ class PCIeMCTPDDevice : public MCTPDDevice
     ~PCIeMCTPDDevice() override = default;
 
   private:
+    std::vector<uint8_t> getPhysicalAddress() const override;
+    static std::vector<uint8_t> formatPhysicalAddress(
+        const std::vector<uint8_t>& bdf, std::size_t addressLength);
+
     static constexpr const char* configType = "MCTPPCIeTarget";
 };

@@ -670,6 +670,88 @@ TEST(XROTMCTPDDevice, fromValidMinimalConfig)
     EXPECT_EQ(device->getInterface(), "xrot0");
 }
 
+TEST(PCIeMCTPDDevice, twoBytePhysicalAddressPreservesBdf)
+{
+    for (const auto& bdf :
+         {std::vector<uint8_t>{0xa0, 0x00}, std::vector<uint8_t>{0x00, 0x00},
+          std::vector<uint8_t>{0xff, 0xff}})
+    {
+        EXPECT_EQ(PCIeMCTPDDevice::formatPhysicalAddress(bdf, 2), bdf);
+    }
+}
+
+TEST(PCIeMCTPDDevice, threeBytePhysicalAddressIncludesRoutingType)
+{
+    EXPECT_EQ(PCIeMCTPDDevice::formatPhysicalAddress({0xa0, 0x00}, 3),
+              (std::vector<uint8_t>{0x02, 0xa0, 0x00}));
+    EXPECT_EQ(PCIeMCTPDDevice::formatPhysicalAddress({0x00, 0x00}, 3),
+              (std::vector<uint8_t>{0x00, 0x00, 0x00}));
+    EXPECT_EQ(PCIeMCTPDDevice::formatPhysicalAddress({0xff, 0xff}, 3),
+              (std::vector<uint8_t>{0x03, 0xff, 0xff}));
+}
+
+TEST(PCIeMCTPDDevice, physicalAddressRejectsUnsupportedLengths)
+{
+    for (std::size_t length : {0, 1, 4, 6})
+    {
+        try
+        {
+            PCIeMCTPDDevice::formatPhysicalAddress({0xa0, 0x00}, length);
+            FAIL() << "Accepted physical address length " << length;
+        }
+        catch (const std::system_error& ex)
+        {
+            EXPECT_EQ(ex.code(), std::errc::operation_not_supported);
+        }
+    }
+}
+
+TEST(PCIeMCTPDDevice, physicalAddressRejectsMalformedBdf)
+{
+    for (const auto& bdf : {std::vector<uint8_t>{}, std::vector<uint8_t>{0xa0},
+                            std::vector<uint8_t>{0x02, 0xa0, 0x00}})
+    {
+        EXPECT_THROW(PCIeMCTPDDevice::formatPhysicalAddress(bdf, 2),
+                     std::system_error);
+        EXPECT_THROW(PCIeMCTPDDevice::formatPhysicalAddress(bdf, 3),
+                     std::system_error);
+    }
+}
+
+TEST(PCIeMCTPDDevice, missingInterfaceCanRetrySetupWithoutChangingIdentity)
+{
+    SensorBaseConfigMap iface{{"Type", "MCTPPCIeTarget"},
+                              {"Name", "pcie-missing-interface"},
+                              {"Interface", "pcie-test-absent"},
+                              {"Address", "0002:a0:00.0"}};
+    auto device = PCIeMCTPDDevice::from({}, iface);
+    ASSERT_NE(device, nullptr);
+    const auto originalId = device->id();
+    const auto originalDescription = device->describe();
+
+    // There is no D-Bus connection: setup must return through the callback
+    // before attempting AssignEndpoint, and remain safe on the next retry.
+    for (int attempt = 0; attempt < 2; ++attempt)
+    {
+        bool called = false;
+        device->setup([&called](const std::error_code& ec,
+                                const std::shared_ptr<MCTPEndpoint>& endpoint) {
+            called = true;
+            EXPECT_EQ(ec, std::errc::no_such_device);
+            EXPECT_EQ(endpoint, nullptr);
+        });
+        EXPECT_TRUE(called);
+        EXPECT_EQ(device->id(), originalId);
+        EXPECT_EQ(device->describe(), originalDescription);
+    }
+}
+
+TEST(MCTPDDevice, defaultPhysicalAddressPreservesOtherTransports)
+{
+    TestUSBMCTPDDevice device({}, "usb-test", "mctpusb0", {0x09});
+    EXPECT_EQ(device.getPhysicalAddress(), (std::vector<uint8_t>{0x09}));
+}
+
 TEST(PCIeMCTPDDevice, matchEmptyConfig)
 {
     SensorData config{};
