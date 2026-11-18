@@ -8264,6 +8264,314 @@ class AsyncFixture : public FakeConnFixture
     }
 };
 
+namespace
+{
+
+class RetryPCIeMCTPDDevice : public PCIeMCTPDDevice
+{
+  public:
+    using PCIeMCTPDDevice::PCIeMCTPDDevice;
+    std::optional<std::errc> addressError = std::errc::no_such_device;
+    mutable unsigned addressReads = 0;
+
+  private:
+    std::vector<uint8_t> getPhysicalAddress() const override
+    {
+        ++addressReads;
+        if (addressError)
+        {
+            throw std::system_error(std::make_error_code(*addressError));
+        }
+        return {0x02, 0xa0, 0x00};
+    }
+};
+
+class PCIeDiscoveryRetryTest : public AsyncFixture
+{
+  protected:
+    std::shared_ptr<RetryPCIeMCTPDDevice> device;
+    std::shared_ptr<MCTPDEndpoint> endpoint;
+
+    void SetUp() override
+    {
+        AsyncFixture::SetUp();
+        device = std::make_shared<RetryPCIeMCTPDDevice>(
+            conn, "pcie-discovery-retry", "mctppci0",
+            std::vector<uint8_t>{0xa0, 0x00});
+        endpoint = std::make_shared<MCTPDEndpoint>(
+            device, conn,
+            sdbusplus::object_path(
+                "/au/com/codeconstruct/mctp1/networks/1/endpoints/10"),
+            1, 10);
+        device->endpoint = endpoint;
+        device->setRequestSetupCallback(
+            [](const auto&) {
+                ADD_FAILURE()
+                    << "Assigned endpoint should retry discovery directly";
+            });
+    }
+
+    void TearDown() override
+    {
+        device->cleanupDiscoveryNotify();
+        device->endpoint.reset();
+        endpoint.reset();
+        device.reset();
+        AsyncFixture::TearDown();
+    }
+
+    void startDiscovery()
+    {
+        device->performDiscovery();
+        completeBridgeProbe();
+    }
+
+    void completeBridgeProbe()
+    {
+        ASSERT_EQ(gPendingAsyncCalls.size(), 1U);
+        EXPECT_STREQ(sd_bus_message_get_member(gPendingAsyncCalls[0].request),
+                     "GetAll");
+        // A direct endpoint has no Bridge1 interface, so try LearnEndpoint.
+        driveAsyncCallUnknownInterface();
+    }
+
+    void runRetry()
+    {
+        ASSERT_TRUE(device->discoveryNeeded);
+        ASSERT_NE(device->discoveryCheckTimer, nullptr);
+        const auto remaining = device->discoveryCheckTimer->expiry() -
+                               std::chrono::steady_clock::now();
+        EXPECT_GT(remaining, std::chrono::milliseconds(0));
+        EXPECT_LE(remaining, std::chrono::seconds(5));
+        io.restart();
+        io.run_for(std::chrono::milliseconds(5100));
+        completeBridgeProbe();
+    }
+};
+
+TEST_F(PCIeDiscoveryRetryTest, RecoversWithoutAnotherDiscoveryNotify)
+{
+    startDiscovery();
+    ASSERT_EQ(device->addressReads, 1U);
+    ASSERT_EQ(device->discoveryRetryCount, 1U);
+    ASSERT_TRUE(gPendingAsyncCalls.empty());
+
+    device->addressError.reset();
+    runRetry();
+
+    EXPECT_EQ(device->addressReads, 2U);
+    EXPECT_EQ(device->discoveryRetryCount, 0U);
+    EXPECT_FALSE(device->discoveryNeeded);
+    EXPECT_EQ(device->endpoint, endpoint);
+    ASSERT_EQ(gPendingAsyncCalls.size(), 1U);
+    auto* request = gPendingAsyncCalls[0].request;
+    EXPECT_STREQ(sd_bus_message_get_member(request), "LearnEndpoint");
+    ASSERT_GE(sd_bus_message_rewind(request, true), 0);
+    const void* bytes = nullptr;
+    std::size_t length = 0;
+    ASSERT_GT(sd_bus_message_read_array(request, 'y', &bytes, &length), 0);
+    ASSERT_EQ(length, 3U);
+    const auto* address = static_cast<const uint8_t*>(bytes);
+    EXPECT_EQ((std::vector<uint8_t>{address, address + length}),
+              (std::vector<uint8_t>{0x02, 0xa0, 0x00}));
+    driveAsyncCallAssignEndpoint(
+        10, 1, "/au/com/codeconstruct/mctp1/networks/1/endpoints/10", false);
+    EXPECT_EQ(device->endpoint, endpoint);
+}
+
+TEST_F(PCIeDiscoveryRetryTest, StopsAfterThreeRetries)
+{
+    startDiscovery();
+    for (unsigned retry = 1; retry <= 3; ++retry)
+    {
+        EXPECT_EQ(device->discoveryRetryCount, retry);
+        ASSERT_TRUE(device->discoveryNeeded);
+        ASSERT_TRUE(gPendingAsyncCalls.empty());
+        runRetry();
+    }
+
+    EXPECT_EQ(device->addressReads, 4U);
+    EXPECT_EQ(device->discoveryRetryCount, 3U);
+    EXPECT_FALSE(device->discoveryNeeded);
+    EXPECT_EQ(device->discoveryCheckTimer->cancel(), 0U);
+    EXPECT_TRUE(gPendingAsyncCalls.empty());
+    EXPECT_EQ(device->endpoint, endpoint);
+}
+
+TEST_F(PCIeDiscoveryRetryTest, DuplicateNotificationsDoNotExtendRetryBudget)
+{
+    startDiscovery();
+    ASSERT_TRUE(device->discoveryNeeded);
+    const auto expiry = device->discoveryCheckTimer->expiry();
+    const auto generation = device->discoveryGeneration;
+    sdbusplus::message_t notification(nullptr);
+    device->onDiscoveryNotify(notification);
+    device->onDiscoveryNotify(notification);
+
+    EXPECT_EQ(device->discoveryRetryCount, 1U);
+    EXPECT_EQ(device->discoveryCheckTimer->expiry(), expiry);
+    EXPECT_EQ(device->discoveryGeneration, generation);
+    EXPECT_EQ(device->addressReads, 1U);
+    EXPECT_TRUE(gPendingAsyncCalls.empty());
+}
+
+TEST_F(PCIeDiscoveryRetryTest, FreshNotificationRestartsExhaustedBudget)
+{
+    device->discoveryRetryCount = 3;
+    sdbusplus::message_t notification(nullptr);
+    device->onDiscoveryNotify(notification);
+
+    EXPECT_EQ(device->discoveryRetryCount, 0U);
+    EXPECT_TRUE(device->discoveryNeeded);
+    EXPECT_EQ(device->addressReads, 0U);
+    EXPECT_TRUE(gPendingAsyncCalls.empty());
+}
+
+TEST_F(PCIeDiscoveryRetryTest, NotificationDuringProbeKeepsReplyValid)
+{
+    device->addressError.reset();
+    device->performDiscovery();
+    ASSERT_EQ(gPendingAsyncCalls.size(), 1U);
+    const auto generation = device->discoveryGeneration;
+
+    // The previous debounce timer has fired and GetAll is still in flight.
+    sdbusplus::message_t notification(nullptr);
+    device->onDiscoveryNotify(notification);
+    EXPECT_EQ(device->discoveryGeneration, generation);
+    EXPECT_TRUE(device->discoveryNeeded);
+
+    completeBridgeProbe();
+    EXPECT_EQ(device->addressReads, 1U);
+    ASSERT_EQ(gPendingAsyncCalls.size(), 1U);
+    EXPECT_STREQ(sd_bus_message_get_member(gPendingAsyncCalls[0].request),
+                 "LearnEndpoint");
+    driveAsyncCallAssignEndpoint(
+        10, 1, "/au/com/codeconstruct/mctp1/networks/1/endpoints/10", false);
+    EXPECT_EQ(device->endpoint, endpoint);
+    EXPECT_TRUE(device->discoveryNeeded);
+}
+
+TEST_F(PCIeDiscoveryRetryTest, NotificationDuringLearnReplyKeepsResetFallback)
+{
+    device->addressError.reset();
+    startDiscovery();
+    ASSERT_EQ(gPendingAsyncCalls.size(), 1U);
+    EXPECT_STREQ(sd_bus_message_get_member(gPendingAsyncCalls[0].request),
+                 "LearnEndpoint");
+    unsigned setupRequests = 0;
+    device->setRequestSetupCallback([&setupRequests](const auto&) {
+        ++setupRequests;
+    });
+
+    sdbusplus::message_t notification(nullptr);
+    device->onDiscoveryNotify(notification);
+    // Even with another notification pending, this reply must still trigger
+    // the existing endpoint-removal/setup fallback.
+    driveAsyncCallAssignEndpoint(0, 1, "", false);
+
+    EXPECT_EQ(setupRequests, 1U);
+    EXPECT_EQ(device->endpoint, nullptr);
+    EXPECT_TRUE(gPendingAsyncCalls.empty());
+}
+
+TEST_F(PCIeDiscoveryRetryTest, NotificationDuringBridgeProbeKeepsRoutingRefresh)
+{
+    device->performDiscovery();
+    ASSERT_EQ(gPendingAsyncCalls.size(), 1U);
+    sdbusplus::message_t notification(nullptr);
+    device->onDiscoveryNotify(notification);
+    driveAsyncCallSuccess();
+
+    EXPECT_EQ(device->addressReads, 0U);
+    ASSERT_EQ(gPendingAsyncCalls.size(), 1U);
+    EXPECT_STREQ(sd_bus_message_get_member(gPendingAsyncCalls[0].request),
+                 "GetRoutingTable");
+    driveAsyncCallSuccess();
+    EXPECT_TRUE(device->discoveryNeeded);
+}
+
+TEST_F(PCIeDiscoveryRetryTest, UndiscoveredEndpointCancelsRetryAndRequestsSetup)
+{
+    startDiscovery();
+    ASSERT_TRUE(device->discoveryNeeded);
+    device->endpoint.reset();
+    unsigned setupRequests = 0;
+    device->setRequestSetupCallback([&setupRequests](const auto&) {
+        ++setupRequests;
+    });
+    sdbusplus::message_t notification(nullptr);
+    device->onDiscoveryNotify(notification);
+
+    EXPECT_EQ(setupRequests, 1U);
+    EXPECT_EQ(device->discoveryRetryCount, 0U);
+    EXPECT_FALSE(device->discoveryNeeded);
+    EXPECT_EQ(device->discoveryCheckTimer->cancel(), 0U);
+    io.restart();
+    io.poll();
+    EXPECT_EQ(device->addressReads, 1U);
+    EXPECT_EQ(setupRequests, 1U);
+    EXPECT_TRUE(gPendingAsyncCalls.empty());
+}
+
+TEST_F(PCIeDiscoveryRetryTest, UnsupportedBindingDoesNotRetry)
+{
+    device->addressError = std::errc::operation_not_supported;
+    startDiscovery();
+
+    EXPECT_EQ(device->addressReads, 1U);
+    EXPECT_EQ(device->discoveryRetryCount, 0U);
+    EXPECT_FALSE(device->discoveryNeeded);
+    EXPECT_EQ(device->discoveryCheckTimer, nullptr);
+    EXPECT_TRUE(gPendingAsyncCalls.empty());
+}
+
+TEST_F(PCIeDiscoveryRetryTest, UnreadableMetadataSchedulesRetry)
+{
+    device->addressError = std::errc::invalid_argument;
+    startDiscovery();
+
+    EXPECT_EQ(device->addressReads, 1U);
+    EXPECT_EQ(device->discoveryRetryCount, 1U);
+    EXPECT_TRUE(device->discoveryNeeded);
+}
+
+TEST_F(PCIeDiscoveryRetryTest, RemovalCancelsPendingRetry)
+{
+    startDiscovery();
+    ASSERT_TRUE(device->discoveryNeeded);
+    device->remove();
+
+    EXPECT_FALSE(device->discoveryNeeded);
+    EXPECT_EQ(device->discoveryRetryCount, 0U);
+    EXPECT_EQ(device->discoveryCheckTimer->cancel(), 0U);
+    ASSERT_EQ(gPendingAsyncCalls.size(), 1U);
+    EXPECT_STREQ(sd_bus_message_get_member(gPendingAsyncCalls[0].request),
+                 "Remove");
+    io.restart();
+    io.poll();
+    EXPECT_EQ(device->addressReads, 1U);
+    EXPECT_EQ(gPendingAsyncCalls.size(), 1U);
+}
+
+TEST_F(PCIeDiscoveryRetryTest, InFlightProbeCannotRearmRetryAfterRemoval)
+{
+    device->performDiscovery();
+    ASSERT_EQ(gPendingAsyncCalls.size(), 1U);
+    device->remove();
+    ASSERT_EQ(gPendingAsyncCalls.size(), 2U);
+    driveAsyncCallUnknownInterface();
+
+    EXPECT_EQ(device->addressReads, 0U);
+    EXPECT_FALSE(device->discoveryNeeded);
+    EXPECT_EQ(device->discoveryRetryCount, 0U);
+    EXPECT_EQ(device->discoveryCheckTimer, nullptr);
+    ASSERT_EQ(gPendingAsyncCalls.size(), 1U);
+    EXPECT_STREQ(sd_bus_message_get_member(gPendingAsyncCalls[0].request),
+                 "Remove");
+}
+
+} // namespace
+
 // ===========================================================================
 // Group G148: setup() — onSetup success path with staticEID
 // (AssignEndpointStatic) MCTPEndpoint.cpp lines 636-682: onSetup lambda

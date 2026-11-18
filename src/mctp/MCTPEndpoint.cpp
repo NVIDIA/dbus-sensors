@@ -99,6 +99,9 @@ MCTPDDevice::~MCTPDDevice()
 void MCTPDDevice::cleanupDiscoveryNotify()
 {
     discoveryNeeded = false;
+    discoveryRetryCount = 0;
+    // Invalidate callbacks already queued before the device was removed.
+    ++discoveryGeneration;
     if (discoveryCheckTimer)
     {
         try
@@ -173,6 +176,8 @@ void MCTPDDevice::onDiscoveryNotify(sdbusplus::message_t& /*unused*/)
      */
     if (!this->endpoint)
     {
+        // An undiscovered endpoint takes priority over a pending retry.
+        cleanupDiscoveryNotify();
         this->performDiscovery();
         return;
     }
@@ -184,30 +189,43 @@ void MCTPDDevice::onDiscoveryNotify(sdbusplus::message_t& /*unused*/)
         return;
     }
 
+    // A new notification starts a fresh retry budget. Notifications coalesced
+    // while a timer is pending must not extend the current budget. Preserve
+    // outstanding replies: only cleanup invalidates a discovery generation.
+    discoveryRetryCount = 0;
+
+    scheduleDiscovery();
+}
+
+void MCTPDDevice::scheduleDiscovery()
+{
+    if (discoveryNeeded)
+    {
+        return;
+    }
+    if (!discoveryCheckTimer)
+    {
+        discoveryCheckTimer = std::make_unique<boost::asio::steady_timer>(
+            connection->get_io_context());
+    }
     discoveryNeeded = true;
 
-    info(
-        "First DiscoveryNotify for {INTERFACE} => scheduling discovery in ~5s.",
-        "INTERFACE", this->interface);
-    /* Broad logic: This  bumps up discovery notify handler timer for
-    another 5s. This is done to ensure that a flood of discovery notifies do
-    not cause us to repeatedly perform rediscovery. Upon a timer expiry, the
-    event loop will initiate a re-query of the routing table from the bridge
-    and update the D-Bus objects. */
-
-    // Cancel any previous timer (if still pending)
-    discoveryCheckTimer->cancel();
-
+    info("Scheduling discovery for {INTERFACE} in ~5s.", "INTERFACE",
+         this->interface);
+    // Coalesce notifications and address-resolution retries into one timer.
     using namespace std::chrono_literals;
     discoveryCheckTimer->expires_after(5s);
     discoveryCheckTimer->async_wait(
-        [weakThis = weak_from_this()](const boost::system::error_code& ecWait) {
-            if (ecWait == boost::asio::error::operation_aborted)
+        [weakThis = weak_from_this(), generation = discoveryGeneration](
+            const boost::system::error_code& ecWait) {
+            if (ecWait)
             {
                 return;
             }
-            if (auto self = weakThis.lock())
+            if (auto self = weakThis.lock();
+                self && self->discoveryGeneration == generation)
             {
+                // Clear before discovery so a failure can schedule a retry.
                 self->discoveryNeeded = false;
                 self->performDiscovery();
             }
@@ -315,9 +333,10 @@ void MCTPDDevice::performDiscovery()
      *        no need to do re-discovery. MCTPD will send fake connectivity
      *        signal.
      */
-    auto requestSetup = [weakSelf = weak_from_this()]() {
+    const auto generation = discoveryGeneration;
+    auto requestSetup = [weakSelf = weak_from_this(), generation]() {
         auto self = weakSelf.lock();
-        if (!self)
+        if (!self || self->discoveryGeneration != generation)
         {
             return;
         }
@@ -345,19 +364,20 @@ void MCTPDDevice::performDiscovery()
 
     auto path = std::string(mctpdControlPath) + "/interfaces/" +
                 this->interface;
-    auto continueDiscovery = [weakSelf = weak_from_this(), path, requestSetup](
-                                 const std::string& dbusMethod, uint8_t eid) {
+    auto continueDiscovery = [weakSelf = weak_from_this(), path, requestSetup,
+                              generation](const std::string& dbusMethod,
+                                          uint8_t eid) {
         auto self = weakSelf.lock();
-        if (!self)
+        if (!self || self->discoveryGeneration != generation)
         {
             return;
         }
 
-        auto callback = [weakSelf, requestSetup,
+        auto callback = [weakSelf, requestSetup, generation,
                          dbusMethod](const boost::system::error_code& ec,
                                      sdbusplus::message_t& msg) {
             auto self = weakSelf.lock();
-            if (!self)
+            if (!self || self->discoveryGeneration != generation)
             {
                 return;
             }
@@ -445,8 +465,25 @@ void MCTPDDevice::performDiscovery()
         {
             warning("Cannot resolve physical address for {INTERFACE}: {ERROR}",
                     "INTERFACE", self->interface, "ERROR", ex.what());
+            // An unsupported binding cannot recover by waiting. Missing or
+            // unreadable interface metadata may recover during link setup.
+            if (ex.code() == std::errc::operation_not_supported ||
+                self->discoveryNeeded)
+            {
+                return;
+            }
+            if (self->discoveryRetryCount >= maxDiscoveryRetries)
+            {
+                warning(
+                    "Discovery retries exhausted for {INTERFACE}; waiting for a new DiscoveryNotify",
+                    "INTERFACE", self->interface);
+                return;
+            }
+            ++self->discoveryRetryCount;
+            self->scheduleDiscovery();
             return;
         }
+        self->discoveryRetryCount = 0;
         self->connection->async_method_call(callback, mctpdBusName, path,
                                             mctpdControlInterface, dbusMethod,
                                             address);
@@ -459,15 +496,15 @@ void MCTPDDevice::performDiscovery()
         "INTERFACE", this->interface);
     hasBridgeInterface(
         connection, endpointPath,
-        [weakSelf = weak_from_this(), continueDiscovery, requestSetup,
-         eid](std::optional<bool> bridge) {
+        [weakSelf = weak_from_this(), continueDiscovery, requestSetup, eid,
+         generation](std::optional<bool> bridge) {
             if (!bridge)
             {
                 return;
             }
 
             auto self = weakSelf.lock();
-            if (!self)
+            if (!self || self->discoveryGeneration != generation)
             {
                 return;
             }

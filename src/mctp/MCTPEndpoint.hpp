@@ -478,7 +478,13 @@ class MCTPDDevice :
     std::unique_ptr<sdbusplus::match> removeMatch;
     std::unique_ptr<sdbusplus::bus::match_t> discoveryNotifyMatch;
     bool discoveryNeeded = false;
+    // Best effort: three delayed retries, then wait for a new notification.
+    static constexpr unsigned maxDiscoveryRetries = 3;
+    unsigned discoveryRetryCount = 0;
+    // Changed only by cleanup to invalidate work from the previous lifetime.
+    std::size_t discoveryGeneration = 0;
     std::unique_ptr<boost::asio::steady_timer> discoveryCheckTimer;
+    void scheduleDiscovery();
     void cleanupDiscoveryNotify();
     void performDiscovery();
 
