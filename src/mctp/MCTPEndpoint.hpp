@@ -8,8 +8,10 @@
 #include <sdbusplus/message/native_types.hpp>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -453,9 +455,12 @@ class MCTPDDevice :
 
     // Keep the configured address stable for device identity, while allowing
     // transports to encode the address required by their kernel binding.
-    virtual std::vector<uint8_t> getPhysicalAddress() const
+    using PhysicalAddressCallback =
+        std::function<void(std::error_code, const std::vector<uint8_t>&)>;
+    virtual void resolvePhysicalAddress(
+        const PhysicalAddressCallback& complete) const
     {
-        return physaddr;
+        complete({}, physaddr);
     }
 
     // Callback to request setup through the reactor
@@ -468,6 +473,12 @@ class MCTPDDevice :
         const std::weak_ptr<MCTPDDevice>& weak, const std::string& objpath,
         sdbusplus::message_t& msg);
 
+    using SetupCallback = std::function<void(
+        const std::error_code&, const std::shared_ptr<MCTPEndpoint>&)>;
+    void setupWithAddress(const std::vector<uint8_t>& address,
+                          SetupCallback added);
+    std::size_t removalGeneration = 0;
+
     const std::optional<std::uint8_t> staticEID;
     const std::optional<std::uint8_t> bridgePoolStartEid;
     const std::optional<std::uint8_t> bridgePoolEndEid;
@@ -479,14 +490,19 @@ class MCTPDDevice :
     std::unique_ptr<sdbusplus::bus::match_t> discoveryNotifyMatch;
     bool discoveryNeeded = false;
     // Best effort: three delayed retries, then wait for a new notification.
-    static constexpr unsigned maxDiscoveryRetries = 3;
-    unsigned discoveryRetryCount = 0;
+    static constexpr std::size_t maxDiscoveryRetries = 3;
+    std::size_t discoveryRetryCount = 0;
     // Changed only by cleanup to invalidate work from the previous lifetime.
     std::size_t discoveryGeneration = 0;
     std::unique_ptr<boost::asio::steady_timer> discoveryCheckTimer;
     void scheduleDiscovery();
+    static void handleDiscoveryTimer(const std::weak_ptr<MCTPDDevice>& weak,
+                                     std::size_t generation,
+                                     const boost::system::error_code& ec);
+    void onDiscoveryTimerExpired(std::size_t generation);
     void cleanupDiscoveryNotify();
     void performDiscovery();
+    void retryDiscovery(std::error_code ec);
 
     // Health monitoring members
     std::unique_ptr<boost::asio::steady_timer> healthTimer;
@@ -811,7 +827,9 @@ class PCIeMCTPDDevice : public MCTPDDevice
     ~PCIeMCTPDDevice() override = default;
 
   private:
-    std::vector<uint8_t> getPhysicalAddress() const override;
+    void resolvePhysicalAddress(
+        const PhysicalAddressCallback& complete) const override;
+    virtual std::filesystem::path addressLengthPath() const;
     static std::vector<uint8_t> formatPhysicalAddress(
         const std::vector<uint8_t>& bdf, std::size_t addressLength);
 

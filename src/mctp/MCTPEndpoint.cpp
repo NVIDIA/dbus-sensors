@@ -6,10 +6,16 @@
 #include "VariantVisitors.hpp"
 
 #include <asm-generic/errno.h>
+#include <fcntl.h>
 #include <systemd/sd-bus-protocol.h>
+#include <unistd.h>
 
+#include <boost/asio/buffer.hpp>
 #include <boost/asio/error.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/posix/stream_descriptor.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <boost/scope/scope_exit.hpp>
 #include <boost/system/detail/errc.hpp>
 #include <phosphor-logging/device_error_log.hpp>
 #include <phosphor-logging/lg2.hpp>
@@ -21,14 +27,15 @@
 #include <sdbusplus/message/native_types.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
+#include <cerrno>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <format>
-#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
@@ -216,20 +223,33 @@ void MCTPDDevice::scheduleDiscovery()
     using namespace std::chrono_literals;
     discoveryCheckTimer->expires_after(5s);
     discoveryCheckTimer->async_wait(
-        [weakThis = weak_from_this(), generation = discoveryGeneration](
-            const boost::system::error_code& ecWait) {
-            if (ecWait)
-            {
-                return;
-            }
-            if (auto self = weakThis.lock();
-                self && self->discoveryGeneration == generation)
-            {
-                // Clear before discovery so a failure can schedule a retry.
-                self->discoveryNeeded = false;
-                self->performDiscovery();
-            }
-        });
+        std::bind_front(MCTPDDevice::handleDiscoveryTimer, weak_from_this(),
+                        discoveryGeneration));
+}
+
+void MCTPDDevice::handleDiscoveryTimer(const std::weak_ptr<MCTPDDevice>& weak,
+                                       std::size_t generation,
+                                       const boost::system::error_code& ec)
+{
+    if (ec)
+    {
+        return;
+    }
+    if (auto self = weak.lock())
+    {
+        self->onDiscoveryTimerExpired(generation);
+    }
+}
+
+void MCTPDDevice::onDiscoveryTimerExpired(std::size_t generation)
+{
+    if (discoveryGeneration != generation)
+    {
+        return;
+    }
+    // Clear before discovery so a failure can schedule a retry.
+    discoveryNeeded = false;
+    performDiscovery();
 }
 
 static bool isBridgeInterfaceAbsent(sdbusplus::message_t& msg)
@@ -456,37 +476,26 @@ void MCTPDDevice::performDiscovery()
             "INTERFACE", self->interface);
         info("Calling LearnEndpoint for {INTERFACE} with EID {EID}",
              "INTERFACE", self->interface, "EID", eid);
-        std::vector<uint8_t> address;
-        try
-        {
-            address = self->getPhysicalAddress();
-        }
-        catch (const std::system_error& ex)
-        {
-            warning("Cannot resolve physical address for {INTERFACE}: {ERROR}",
-                    "INTERFACE", self->interface, "ERROR", ex.what());
-            // An unsupported binding cannot recover by waiting. Missing or
-            // unreadable interface metadata may recover during link setup.
-            if (ex.code() == std::errc::operation_not_supported ||
-                self->discoveryNeeded)
-            {
-                return;
-            }
-            if (self->discoveryRetryCount >= maxDiscoveryRetries)
-            {
-                warning(
-                    "Discovery retries exhausted for {INTERFACE}; waiting for a new DiscoveryNotify",
-                    "INTERFACE", self->interface);
-                return;
-            }
-            ++self->discoveryRetryCount;
-            self->scheduleDiscovery();
-            return;
-        }
-        self->discoveryRetryCount = 0;
-        self->connection->async_method_call(callback, mctpdBusName, path,
-                                            mctpdControlInterface, dbusMethod,
-                                            address);
+        const std::weak_ptr<MCTPDEndpoint> queriedEndpoint = self->endpoint;
+        self->resolvePhysicalAddress(
+            [weakSelf, generation, queriedEndpoint, callback, path, dbusMethod](
+                std::error_code ec, const std::vector<uint8_t>& address) {
+                auto self = weakSelf.lock();
+                if (!self || self->discoveryGeneration != generation ||
+                    !self->endpoint || self->endpoint != queriedEndpoint.lock())
+                {
+                    return;
+                }
+                if (ec)
+                {
+                    self->retryDiscovery(ec);
+                    return;
+                }
+                self->discoveryRetryCount = 0;
+                self->connection->async_method_call(callback, mctpdBusName,
+                                                    path, mctpdControlInterface,
+                                                    dbusMethod, address);
+            });
     };
 
     const uint8_t eid = this->endpoint->eid();
@@ -521,6 +530,27 @@ void MCTPDDevice::performDiscovery()
             continueDiscovery(*bridge ? "GetRoutingTable" : "LearnEndpoint",
                               eid);
         });
+}
+
+void MCTPDDevice::retryDiscovery(std::error_code ec)
+{
+    warning("Cannot resolve physical address for {INTERFACE}: {ERROR}",
+            "INTERFACE", interface, "ERROR", ec.message());
+    // An unsupported binding cannot recover by waiting. Missing or unreadable
+    // interface metadata may recover during link setup.
+    if (ec == std::errc::operation_not_supported || discoveryNeeded)
+    {
+        return;
+    }
+    if (discoveryRetryCount >= maxDiscoveryRetries)
+    {
+        warning(
+            "Discovery retries exhausted for {INTERFACE}; waiting for a new DiscoveryNotify",
+            "INTERFACE", interface);
+        return;
+    }
+    ++discoveryRetryCount;
+    scheduleDiscovery();
 }
 
 void MCTPDDevice::onEndpointInterfacesRemoved(
@@ -1030,23 +1060,32 @@ void MCTPDDevice::recover()
     recover(eid);
 }
 
-void MCTPDDevice::setup(
-    std::function<void(const std::error_code& ec,
-                       const std::shared_ptr<MCTPEndpoint>& ep)>&& added)
+void MCTPDDevice::setup(SetupCallback&& added)
 {
-    std::vector<uint8_t> address;
-    try
-    {
-        address = getPhysicalAddress();
-    }
-    catch (const std::system_error& ex)
-    {
-        debug("Cannot resolve physical address for {INTERFACE}: {ERROR}",
-              "INTERFACE", interface, "ERROR", ex.what());
-        added(ex.code(), {});
-        return;
-    }
+    resolvePhysicalAddress(
+        [weak = weak_from_this(), generation = removalGeneration,
+         added = std::move(added)](
+            std::error_code ec, const std::vector<uint8_t>& address) mutable {
+            auto self = weak.lock();
+            if (!self || self->removalGeneration != generation)
+            {
+                return;
+            }
+            if (ec)
+            {
+                debug(
+                    "Cannot resolve physical address for {INTERFACE}: {ERROR}",
+                    "INTERFACE", self->interface, "ERROR", ec.message());
+                added(ec, {});
+                return;
+            }
+            self->setupWithAddress(address, std::move(added));
+        });
+}
 
+void MCTPDDevice::setupWithAddress(const std::vector<uint8_t>& address,
+                                   SetupCallback added)
+{
     // Use a lambda to separate state validation from business logic,
     // where the business logic for a successful setup() is encoded in
     // MctpdDevice::finaliseEndpoint()
@@ -1129,6 +1168,7 @@ void MCTPDDevice::remove()
 
 void MCTPDDevice::remove(std::function<void()>&& removed)
 {
+    ++removalGeneration;
     cleanupDiscoveryNotify();
 
     if (endpoint)
@@ -2873,25 +2913,109 @@ std::vector<uint8_t> PCIeMCTPDDevice::formatPhysicalAddress(
     return {routingType, bdf[0], bdf[1]};
 }
 
-std::vector<uint8_t> PCIeMCTPDDevice::getPhysicalAddress() const
+namespace
 {
-    const auto path =
-        std::filesystem::path("/sys/class/net") / interface / "addr_len";
-    std::ifstream addressLengthFile(path);
-    if (!addressLengthFile.is_open())
+
+using AddressLengthCallback = std::function<void(std::error_code, std::size_t)>;
+
+void readAddressLength(boost::asio::io_context& io,
+                       const std::filesystem::path& path,
+                       AddressLengthCallback complete)
+{
+    struct Read
     {
-        throw std::system_error(std::make_error_code(std::errc::no_such_device),
-                                "Cannot open " + path.string());
+        explicit Read(boost::asio::io_context& io) : file(io) {}
+
+        boost::asio::posix::stream_descriptor file;
+        std::array<char, 16> buffer{};
+    };
+
+    auto read = std::make_shared<Read>(io);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+    {
+        const std::error_code ec(errno, std::generic_category());
+        complete(ec == std::errc::no_such_file_or_directory
+                     ? std::make_error_code(std::errc::no_such_device)
+                     : ec,
+                 0);
+        return;
     }
 
-    std::size_t addressLength = 0;
-    if (!(addressLengthFile >> addressLength))
+    boost::scope::scope_exit closeUnassigned([fd] { close(fd); });
+    boost::system::error_code ec;
+    read->file.assign(fd, ec);
+    if (ec)
     {
-        throw std::system_error(
-            std::make_error_code(std::errc::invalid_argument),
-            "Cannot read " + path.string());
+        complete(ec, 0);
+        return;
     }
-    return formatPhysicalAddress(physaddr, addressLength);
+    closeUnassigned.set_active(false);
+
+    // The daemon's io_uring backend reads the sysfs descriptor asynchronously.
+    read->file.async_read_some(
+        boost::asio::buffer(read->buffer),
+        [read, complete = std::move(complete)](
+            const boost::system::error_code& ec, std::size_t received) {
+            if (ec && ec != boost::asio::error::eof)
+            {
+                complete(ec, 0);
+                return;
+            }
+
+            // Sysfs exposes addr_len as one newline-terminated decimal value.
+            std::string_view value(read->buffer.data(), received);
+            if (!value.ends_with('\n'))
+            {
+                complete(std::make_error_code(std::errc::invalid_argument), 0);
+                return;
+            }
+            value.remove_suffix(1);
+            std::size_t length{};
+            const auto [end, parseError] = std::from_chars(
+                value.data(), value.data() + value.size(), length);
+            if (parseError != std::errc{} || end != value.data() + value.size())
+            {
+                complete(std::make_error_code(std::errc::invalid_argument), 0);
+                return;
+            }
+            complete({}, length);
+        });
+}
+
+} // namespace
+
+std::filesystem::path PCIeMCTPDDevice::addressLengthPath() const
+{
+    return std::filesystem::path("/sys/class/net") / interface / "addr_len";
+}
+
+void PCIeMCTPDDevice::resolvePhysicalAddress(
+    const PhysicalAddressCallback& complete) const
+{
+    if (!connection)
+    {
+        complete(std::make_error_code(std::errc::not_connected), {});
+        return;
+    }
+    readAddressLength(
+        connection->get_io_context(), addressLengthPath(),
+        [bdf = physaddr, complete](std::error_code ec, std::size_t length) {
+            std::vector<uint8_t> address;
+            if (!ec)
+            {
+                try
+                {
+                    address = formatPhysicalAddress(bdf, length);
+                }
+                catch (const std::system_error& ex)
+                {
+                    ec = ex.code();
+                }
+            }
+            complete(ec, address);
+        });
 }
 
 std::optional<SensorBaseConfigMap> PCIeMCTPDDevice::match(
@@ -2913,7 +3037,7 @@ bool PCIeMCTPDDevice::match(const std::set<std::string>& interfaces)
 /*
  * Parse a PCIe BDF string of the form "[domain:]bus:device.function"
  * (e.g. "0000:01:00.0" or "01:00.0") into the 2-byte BDF { bus, devfn }.
- * getPhysicalAddress() encodes this BDF for the interface's kernel binding
+ * resolvePhysicalAddress() encodes this BDF for the interface's kernel binding
  * when a discovery request is sent.
  *
  * The PCIe domain is parsed but ignored: the BDF encodes only bus:devfn.

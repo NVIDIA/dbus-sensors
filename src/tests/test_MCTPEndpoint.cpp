@@ -688,6 +688,10 @@ TEST(PCIeMCTPDDevice, threeBytePhysicalAddressIncludesRoutingType)
               (std::vector<uint8_t>{0x00, 0x00, 0x00}));
     EXPECT_EQ(PCIeMCTPDDevice::formatPhysicalAddress({0xff, 0xff}, 3),
               (std::vector<uint8_t>{0x03, 0xff, 0xff}));
+    EXPECT_EQ(PCIeMCTPDDevice::formatPhysicalAddress({0x00, 0x01}, 3),
+              (std::vector<uint8_t>{0x02, 0x00, 0x01}));
+    EXPECT_EQ(PCIeMCTPDDevice::formatPhysicalAddress({0xff, 0x00}, 3),
+              (std::vector<uint8_t>{0x02, 0xff, 0x00}));
 }
 
 TEST(PCIeMCTPDDevice, physicalAddressRejectsUnsupportedLengths)
@@ -718,38 +722,17 @@ TEST(PCIeMCTPDDevice, physicalAddressRejectsMalformedBdf)
     }
 }
 
-TEST(PCIeMCTPDDevice, missingInterfaceCanRetrySetupWithoutChangingIdentity)
-{
-    SensorBaseConfigMap iface{{"Type", "MCTPPCIeTarget"},
-                              {"Name", "pcie-missing-interface"},
-                              {"Interface", "pcie-test-absent"},
-                              {"Address", "0002:a0:00.0"}};
-    auto device = PCIeMCTPDDevice::from({}, iface);
-    ASSERT_NE(device, nullptr);
-    const auto originalId = device->id();
-    const auto originalDescription = device->describe();
-
-    // There is no D-Bus connection: setup must return through the callback
-    // before attempting AssignEndpoint, and remain safe on the next retry.
-    for (int attempt = 0; attempt < 2; ++attempt)
-    {
-        bool called = false;
-        device->setup([&called](const std::error_code& ec,
-                                const std::shared_ptr<MCTPEndpoint>& endpoint) {
-            called = true;
-            EXPECT_EQ(ec, std::errc::no_such_device);
-            EXPECT_EQ(endpoint, nullptr);
-        });
-        EXPECT_TRUE(called);
-        EXPECT_EQ(device->id(), originalId);
-        EXPECT_EQ(device->describe(), originalDescription);
-    }
-}
-
 TEST(MCTPDDevice, defaultPhysicalAddressPreservesOtherTransports)
 {
     TestUSBMCTPDDevice device({}, "usb-test", "mctpusb0", {0x09});
-    EXPECT_EQ(device.getPhysicalAddress(), (std::vector<uint8_t>{0x09}));
+    bool resolved = false;
+    device.resolvePhysicalAddress(
+        [&resolved](std::error_code ec, const std::vector<uint8_t>& address) {
+            EXPECT_FALSE(ec);
+            EXPECT_EQ(address, (std::vector<uint8_t>{0x09}));
+            resolved = true;
+        });
+    EXPECT_TRUE(resolved);
 }
 
 TEST(PCIeMCTPDDevice, matchEmptyConfig)
@@ -8267,6 +8250,392 @@ class AsyncFixture : public FakeConnFixture
 namespace
 {
 
+constexpr std::chrono::seconds lookupCompletionTimeout{2};
+
+class PCIeWithTestAddressLength : public PCIeMCTPDDevice
+{
+  public:
+    using PCIeMCTPDDevice::PCIeMCTPDDevice;
+    std::filesystem::path lengthPath;
+
+  private:
+    std::filesystem::path addressLengthPath() const override
+    {
+        return lengthPath;
+    }
+};
+
+class PCIeAssignmentTest : public AsyncFixture
+{
+  protected:
+    std::filesystem::path directory;
+    std::shared_ptr<PCIeWithTestAddressLength> discoveryDevice;
+
+    void SetUp() override
+    {
+        AsyncFixture::SetUp();
+        auto pattern = (std::filesystem::temp_directory_path() /
+                        "mctp-pcie-address-XXXXXX")
+                           .string();
+        ASSERT_NE(mkdtemp(pattern.data()), nullptr);
+        directory = pattern;
+    }
+
+    void TearDown() override
+    {
+        if (discoveryDevice)
+        {
+            discoveryDevice->endpoint.reset();
+            discoveryDevice.reset();
+        }
+        if (!directory.empty())
+        {
+            std::filesystem::remove_all(directory);
+        }
+        AsyncFixture::TearDown();
+    }
+
+    std::shared_ptr<PCIeWithTestAddressLength> makeDevice(
+        std::optional<uint8_t> staticEid = std::nullopt)
+    {
+        auto device = std::make_shared<PCIeWithTestAddressLength>(
+            conn, "pcie-assignment", "mctppci0",
+            std::vector<uint8_t>{0xa0, 0x00}, staticEid);
+        device->lengthPath = directory / "addr_len";
+        return device;
+    }
+
+    void writeLength(const std::string& value)
+    {
+        std::ofstream file(directory / "addr_len");
+        if (!value.empty())
+        {
+            file << value << '\n';
+        }
+        ASSERT_TRUE(file.good()) << "Failed to write fixture addr_len";
+        file.close();
+        ASSERT_TRUE(file.good()) << "Failed to close fixture addr_len";
+    }
+
+    void waitForLookup(const std::function<bool()>& completed)
+    {
+        io.restart();
+        const auto deadline =
+            std::chrono::steady_clock::now() + lookupCompletionTimeout;
+        while (!completed() && io.run_one_until(deadline) != 0)
+        {}
+    }
+
+    void startRediscoveryLookup()
+    {
+        discoveryDevice = makeDevice();
+        discoveryDevice->endpoint = std::make_shared<MCTPDEndpoint>(
+            discoveryDevice, conn,
+            sdbusplus::object_path(
+                "/au/com/codeconstruct/mctp1/networks/1/endpoints/10"),
+            1, 10);
+        discoveryDevice->setRequestSetupCallback([](const auto&) {
+            ADD_FAILURE() << "Stale lookup should not request setup";
+        });
+        writeLength("3");
+        discoveryDevice->performDiscovery();
+        ASSERT_EQ(gPendingAsyncCalls.size(), 1U);
+        driveAsyncCallUnknownInterface();
+        ASSERT_TRUE(gPendingAsyncCalls.empty());
+    }
+
+    void checkAssignment(std::optional<uint8_t> staticEid, const char* method,
+                         const std::string& length,
+                         const std::vector<uint8_t>& expectedAddress)
+    {
+        auto device = makeDevice(staticEid);
+        writeLength(length);
+        bool completed = false;
+        device->setup([&completed](const std::error_code& ec, const auto& ep) {
+            EXPECT_FALSE(ec);
+            ASSERT_NE(ep, nullptr);
+            EXPECT_EQ(ep->eid(), 10);
+            completed = true;
+        });
+
+        // A successful lookup is delivered by the reactor's event loop.
+        EXPECT_TRUE(gPendingAsyncCalls.empty());
+        waitForLookup([] { return !gPendingAsyncCalls.empty(); });
+        ASSERT_EQ(gPendingAsyncCalls.size(), 1U);
+        auto* request = gPendingAsyncCalls.front().request;
+        EXPECT_STREQ(sd_bus_message_get_member(request), method);
+        ASSERT_GE(sd_bus_message_rewind(request, true), 0);
+        const void* data = nullptr;
+        std::size_t lengthRead = 0;
+        ASSERT_GT(sd_bus_message_read_array(request, 'y', &data, &lengthRead),
+                  0);
+        ASSERT_EQ(lengthRead, expectedAddress.size());
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        EXPECT_EQ((std::vector<uint8_t>{bytes, bytes + lengthRead}),
+                  expectedAddress);
+        if (staticEid)
+        {
+            uint8_t requestedEid = 0;
+            ASSERT_GT(sd_bus_message_read_basic(request, 'y', &requestedEid),
+                      0);
+            EXPECT_EQ(requestedEid, *staticEid);
+        }
+        driveAsyncCallAssignEndpoint(
+            10, 1, "/au/com/codeconstruct/mctp1/networks/1/endpoints/10", true);
+        EXPECT_TRUE(completed);
+        device->endpoint.reset();
+    }
+};
+
+TEST_F(PCIeAssignmentTest, DynamicAssignmentSendsBothKernelAddressFormats)
+{
+    checkAssignment(std::nullopt, "AssignEndpoint", "2", {0xa0, 0x00});
+    checkAssignment(std::nullopt, "AssignEndpoint", "3", {0x02, 0xa0, 0x00});
+}
+
+TEST_F(PCIeAssignmentTest, StaticAssignmentSendsBothKernelAddressFormats)
+{
+    checkAssignment(10, "AssignEndpointStatic", "2", {0xa0, 0x00});
+    checkAssignment(10, "AssignEndpointStatic", "3", {0x02, 0xa0, 0x00});
+}
+
+TEST_F(PCIeAssignmentTest, MissingInterfaceCanRetryWithoutChangingIdentity)
+{
+    auto device = makeDevice();
+    const auto originalId = device->id();
+    for (int attempt = 0; attempt < 2; ++attempt)
+    {
+        bool completed = false;
+        device->setup([&completed](const std::error_code& ec, const auto& ep) {
+            EXPECT_EQ(ec, std::errc::no_such_device);
+            EXPECT_EQ(ep, nullptr);
+            completed = true;
+        });
+        waitForLookup([&completed] { return completed; });
+        ASSERT_TRUE(completed);
+        EXPECT_TRUE(gPendingAsyncCalls.empty());
+        EXPECT_EQ(device->id(), originalId);
+    }
+}
+
+TEST_F(PCIeAssignmentTest, InvalidAddressLengthStopsBeforeAssignment)
+{
+    auto device = makeDevice();
+    for (const auto& [value, expectedError] :
+         {std::pair{"", std::errc::invalid_argument},
+          std::pair{"unreadable", std::errc::invalid_argument},
+          std::pair{"3junk", std::errc::invalid_argument},
+          std::pair{"1234567890123456", std::errc::invalid_argument},
+          std::pair{"4", std::errc::operation_not_supported}})
+    {
+        writeLength(value);
+        std::optional<std::error_code> result;
+        device->setup([&result](const std::error_code& ec, const auto& ep) {
+            result = ec;
+            EXPECT_EQ(ep, nullptr);
+        });
+        waitForLookup([&result] { return result.has_value(); });
+        ASSERT_EQ(result,
+                  std::make_optional(std::make_error_code(expectedError)));
+        EXPECT_TRUE(gPendingAsyncCalls.empty());
+    }
+}
+
+TEST_F(PCIeAssignmentTest, DefaultResolverReportsMissingInterface)
+{
+    const auto interface = "pcie-ut-" + std::to_string(getpid());
+    const auto interfaceDirectory =
+        std::filesystem::path("/sys/class/net") / interface;
+    ASSERT_FALSE(std::filesystem::exists(interfaceDirectory));
+    auto device = std::make_shared<PCIeMCTPDDevice>(
+        conn, "missing-interface", interface, std::vector<uint8_t>{0xa0, 0x00});
+    EXPECT_EQ(device->addressLengthPath(), interfaceDirectory / "addr_len");
+    std::optional<std::error_code> result;
+    device->setup([&result](const std::error_code& ec, const auto& ep) {
+        result = ec;
+        EXPECT_EQ(ep, nullptr);
+    });
+    waitForLookup([&result] { return result.has_value(); });
+    EXPECT_EQ(result, std::make_optional(
+                          std::make_error_code(std::errc::no_such_device)));
+    EXPECT_TRUE(gPendingAsyncCalls.empty());
+}
+
+TEST_F(PCIeAssignmentTest, MissingConnectionReturnsSetupError)
+{
+    auto device = std::make_shared<PCIeMCTPDDevice>(
+        nullptr, "disconnected-pcie", "mctppci0",
+        std::vector<uint8_t>{0xa0, 0x00});
+    bool completed = false;
+    device->setup([&completed](const std::error_code& ec, const auto& ep) {
+        EXPECT_EQ(ec, std::errc::not_connected);
+        EXPECT_EQ(ep, nullptr);
+        completed = true;
+    });
+    EXPECT_TRUE(completed);
+    EXPECT_TRUE(gPendingAsyncCalls.empty());
+}
+
+TEST_F(PCIeAssignmentTest, OpenFailureReportsActualError)
+{
+    auto device = makeDevice();
+    std::filesystem::create_symlink(device->lengthPath.filename(),
+                                    device->lengthPath);
+    std::optional<std::error_code> result;
+    device->setup([&result](const std::error_code& ec, const auto& ep) {
+        result = ec;
+        EXPECT_EQ(ep, nullptr);
+    });
+    waitForLookup([&result] { return result.has_value(); });
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result.value_or(std::error_code{}),
+              std::errc::too_many_symbolic_link_levels);
+    EXPECT_TRUE(gPendingAsyncCalls.empty());
+}
+
+TEST_F(PCIeAssignmentTest, ReadFailureStopsBeforeAssignment)
+{
+    auto device = makeDevice();
+    ASSERT_TRUE(std::filesystem::create_directory(device->lengthPath));
+    std::optional<std::error_code> result;
+    device->setup([&result](const std::error_code& ec, const auto& ep) {
+        result = ec;
+        EXPECT_EQ(ep, nullptr);
+    });
+    waitForLookup([&result] { return result.has_value(); });
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result.value_or(std::error_code{}), std::errc::is_a_directory);
+    EXPECT_TRUE(gPendingAsyncCalls.empty());
+}
+
+TEST_F(PCIeAssignmentTest, DestructionBeforeLookupSuppressesAssignment)
+{
+    auto device = makeDevice();
+    writeLength("3");
+    device->setup([](const std::error_code&, const auto&) {
+        ADD_FAILURE() << "Received setup completion after destruction";
+    });
+    device.reset();
+    io.restart();
+    io.run_for(lookupCompletionTimeout);
+    EXPECT_TRUE(io.stopped());
+    EXPECT_TRUE(gPendingAsyncCalls.empty());
+}
+
+TEST_F(PCIeAssignmentTest, RediscoveryRetriesWhenAddressLengthAppears)
+{
+    discoveryDevice = makeDevice();
+    constexpr auto endpointPath =
+        "/au/com/codeconstruct/mctp1/networks/1/endpoints/10";
+    auto endpoint = std::make_shared<MCTPDEndpoint>(
+        discoveryDevice, conn, sdbusplus::object_path(endpointPath), 1, 10);
+    discoveryDevice->endpoint = endpoint;
+    discoveryDevice->setRequestSetupCallback([](const auto&) {
+        ADD_FAILURE() << "Existing endpoint should be learned again";
+    });
+
+    discoveryDevice->performDiscovery();
+    ASSERT_EQ(gPendingAsyncCalls.size(), 1U); // Bridge1 probe
+    driveAsyncCallUnknownInterface();
+    waitForLookup([this] { return discoveryDevice->discoveryNeeded; });
+    ASSERT_TRUE(discoveryDevice->discoveryNeeded);
+    EXPECT_EQ(discoveryDevice->discoveryRetryCount, 1U);
+    EXPECT_TRUE(gPendingAsyncCalls.empty());
+    EXPECT_EQ(discoveryDevice->endpoint, endpoint);
+
+    writeLength("3");
+    ASSERT_EQ(discoveryDevice->discoveryCheckTimer->cancel(), 1U);
+    discoveryDevice->onDiscoveryTimerExpired(
+        discoveryDevice->discoveryGeneration);
+    ASSERT_EQ(gPendingAsyncCalls.size(), 1U); // Bridge1 probe on retry
+    driveAsyncCallUnknownInterface();
+    EXPECT_TRUE(gPendingAsyncCalls.empty());  // Address lookup still pending
+    waitForLookup([] { return !gPendingAsyncCalls.empty(); });
+    ASSERT_EQ(gPendingAsyncCalls.size(), 1U);
+    EXPECT_STREQ(sd_bus_message_get_member(gPendingAsyncCalls.front().request),
+                 "LearnEndpoint");
+    driveAsyncCallAssignEndpoint(10, 1, endpointPath, false);
+    EXPECT_EQ(discoveryDevice->endpoint, endpoint);
+    EXPECT_EQ(discoveryDevice->discoveryRetryCount, 0U);
+    EXPECT_FALSE(discoveryDevice->discoveryNeeded);
+}
+
+TEST_F(PCIeAssignmentTest, ReplacedEndpointIgnoresPendingRediscoveryLookup)
+{
+    ASSERT_NO_FATAL_FAILURE(startRediscoveryLookup());
+
+    // Replace the endpoint before the address lookup completion runs.
+    auto replacement = std::make_shared<MCTPDEndpoint>(
+        discoveryDevice, conn,
+        sdbusplus::object_path(
+            "/au/com/codeconstruct/mctp1/networks/1/endpoints/11"),
+        1, 11);
+    discoveryDevice->endpoint = replacement;
+    io.restart();
+    io.run_for(lookupCompletionTimeout);
+    EXPECT_TRUE(io.stopped());
+    EXPECT_TRUE(gPendingAsyncCalls.empty());
+    EXPECT_EQ(discoveryDevice->endpoint, replacement);
+    EXPECT_FALSE(discoveryDevice->discoveryNeeded);
+}
+
+TEST_F(PCIeAssignmentTest, DestructionIgnoresPendingRediscoveryLookup)
+{
+    ASSERT_NO_FATAL_FAILURE(startRediscoveryLookup());
+    const std::weak_ptr<PCIeWithTestAddressLength> oldDevice = discoveryDevice;
+    discoveryDevice->endpoint.reset();
+    discoveryDevice.reset();
+    ASSERT_TRUE(oldDevice.expired());
+
+    io.restart();
+    io.run_for(lookupCompletionTimeout);
+    EXPECT_TRUE(io.stopped());
+    EXPECT_TRUE(gPendingAsyncCalls.empty());
+}
+
+TEST_F(PCIeAssignmentTest, EndpointLossIgnoresPendingRediscoveryLookup)
+{
+    ASSERT_NO_FATAL_FAILURE(startRediscoveryLookup());
+    discoveryDevice->endpointRemoved();
+    ASSERT_EQ(discoveryDevice->endpoint, nullptr);
+
+    io.restart();
+    io.run_for(lookupCompletionTimeout);
+    EXPECT_TRUE(io.stopped());
+    EXPECT_TRUE(gPendingAsyncCalls.empty());
+    EXPECT_FALSE(discoveryDevice->discoveryNeeded);
+}
+
+TEST_F(PCIeAssignmentTest, RemovalIgnoresPendingRediscoveryLookup)
+{
+    ASSERT_NO_FATAL_FAILURE(startRediscoveryLookup());
+    discoveryDevice->remove();
+    ASSERT_EQ(gPendingAsyncCalls.size(), 1U);
+    EXPECT_STREQ(sd_bus_message_get_member(gPendingAsyncCalls.front().request),
+                 "Remove");
+    driveAsyncCallSuccess();
+
+    io.restart();
+    io.run_for(lookupCompletionTimeout);
+    EXPECT_TRUE(io.stopped());
+    EXPECT_TRUE(gPendingAsyncCalls.empty());
+    EXPECT_FALSE(discoveryDevice->discoveryNeeded);
+}
+
+TEST_F(PCIeAssignmentTest, RemovalBeforeLookupCompletionSuppressesAssignment)
+{
+    auto device = makeDevice();
+    writeLength("3");
+    device->setup([](const std::error_code&, const auto&) {
+        ADD_FAILURE() << "Received setup completion after removal";
+    });
+    device->remove();
+    io.restart();
+    io.run_for(lookupCompletionTimeout);
+    EXPECT_TRUE(io.stopped());
+    EXPECT_TRUE(gPendingAsyncCalls.empty());
+}
+
 class RetryPCIeMCTPDDevice : public PCIeMCTPDDevice
 {
   public:
@@ -8275,14 +8644,16 @@ class RetryPCIeMCTPDDevice : public PCIeMCTPDDevice
     mutable unsigned addressReads = 0;
 
   private:
-    std::vector<uint8_t> getPhysicalAddress() const override
+    void resolvePhysicalAddress(
+        const PhysicalAddressCallback& complete) const override
     {
         ++addressReads;
         if (addressError)
         {
-            throw std::system_error(std::make_error_code(*addressError));
+            complete(std::make_error_code(*addressError), {});
+            return;
         }
-        return {0x02, 0xa0, 0x00};
+        complete({}, {0x02, 0xa0, 0x00});
     }
 };
 
@@ -8326,7 +8697,7 @@ class PCIeDiscoveryRetryTest : public AsyncFixture
         completeBridgeProbe();
     }
 
-    void completeBridgeProbe()
+    static void completeBridgeProbe()
     {
         ASSERT_EQ(gPendingAsyncCalls.size(), 1U);
         EXPECT_STREQ(sd_bus_message_get_member(gPendingAsyncCalls[0].request),
@@ -8343,8 +8714,10 @@ class PCIeDiscoveryRetryTest : public AsyncFixture
                                std::chrono::steady_clock::now();
         EXPECT_GT(remaining, std::chrono::milliseconds(0));
         EXPECT_LE(remaining, std::chrono::seconds(5));
-        io.restart();
-        io.run_for(std::chrono::milliseconds(5100));
+        // Drive the timer's completion directly. The existing debounce tests
+        // exercise real expiry; waiting here exceeds Meson's suite timeout.
+        ASSERT_EQ(device->discoveryCheckTimer->cancel(), 1U);
+        device->onDiscoveryTimerExpired(device->discoveryGeneration);
         completeBridgeProbe();
     }
 };
@@ -8382,7 +8755,7 @@ TEST_F(PCIeDiscoveryRetryTest, RecoversWithoutAnotherDiscoveryNotify)
 TEST_F(PCIeDiscoveryRetryTest, StopsAfterThreeRetries)
 {
     startDiscovery();
-    for (unsigned retry = 1; retry <= 3; ++retry)
+    for (std::size_t retry = 1; retry <= 3; ++retry)
     {
         EXPECT_EQ(device->discoveryRetryCount, retry);
         ASSERT_TRUE(device->discoveryNeeded);
@@ -8551,6 +8924,101 @@ TEST_F(PCIeDiscoveryRetryTest, RemovalCancelsPendingRetry)
     io.poll();
     EXPECT_EQ(device->addressReads, 1U);
     EXPECT_EQ(gPendingAsyncCalls.size(), 1U);
+}
+
+TEST_F(PCIeDiscoveryRetryTest, PendingNotifyKeepsItsTimerOnLookupFailure)
+{
+    device->performDiscovery();
+    ASSERT_EQ(gPendingAsyncCalls.size(), 1U);
+    sdbusplus::message_t notification(nullptr);
+    device->onDiscoveryNotify(notification);
+    ASSERT_TRUE(device->discoveryNeeded);
+    ASSERT_NE(device->discoveryCheckTimer, nullptr);
+    const auto expiry = device->discoveryCheckTimer->expiry();
+
+    completeBridgeProbe();
+
+    EXPECT_TRUE(device->discoveryNeeded);
+    EXPECT_EQ(device->discoveryRetryCount, 0U);
+    ASSERT_NE(device->discoveryCheckTimer, nullptr);
+    EXPECT_EQ(device->discoveryCheckTimer->expiry(), expiry);
+    EXPECT_EQ(device->discoveryCheckTimer->cancel(), 1U);
+    EXPECT_EQ(device->addressReads, 1U);
+    EXPECT_TRUE(gPendingAsyncCalls.empty());
+}
+
+TEST_F(PCIeDiscoveryRetryTest, StaleTimerDoesNotRestartDiscoveryAfterRemoval)
+{
+    startDiscovery();
+    ASSERT_TRUE(device->discoveryNeeded);
+    const auto generation = device->discoveryGeneration;
+    device->remove();
+    ASSERT_EQ(gPendingAsyncCalls.size(), 1U);
+    ASSERT_STREQ(sd_bus_message_get_member(gPendingAsyncCalls[0].request),
+                 "Remove");
+    driveAsyncCallSuccess();
+
+    // Asio can deliver a successful timer completion already queued at cancel.
+    device->handleDiscoveryTimer(device, generation, {});
+
+    EXPECT_EQ(device->addressReads, 1U);
+    EXPECT_FALSE(device->discoveryNeeded);
+    EXPECT_TRUE(gPendingAsyncCalls.empty());
+}
+
+TEST_F(PCIeDiscoveryRetryTest, MalformedLearnReplyPreservesEndpoint)
+{
+    device->addressError.reset();
+    startDiscovery();
+    ASSERT_EQ(gPendingAsyncCalls.size(), 1U);
+    ASSERT_STREQ(sd_bus_message_get_member(gPendingAsyncCalls[0].request),
+                 "LearnEndpoint");
+
+    // A method return with a variant fails the expected yisb signature.
+    EXPECT_NO_THROW(driveAsyncCallStringVariant("unexpected reply"));
+
+    EXPECT_EQ(device->endpoint, endpoint);
+    EXPECT_FALSE(device->discoveryNeeded);
+    EXPECT_TRUE(gPendingAsyncCalls.empty());
+}
+
+TEST_F(PCIeDiscoveryRetryTest, EndpointLossDuringBridgeProbeRequestsSetup)
+{
+    const auto setupRequests = std::make_shared<unsigned int>(0);
+    device->setRequestSetupCallback([setupRequests](const auto&) {
+        ++*setupRequests;
+    });
+
+    device->performDiscovery();
+    ASSERT_EQ(gPendingAsyncCalls.size(), 1U);
+    device->endpointRemoved();
+    ASSERT_EQ(device->endpoint, nullptr);
+
+    completeBridgeProbe();
+
+    EXPECT_EQ(*setupRequests, 1U);
+    EXPECT_EQ(device->addressReads, 0U);
+    EXPECT_TRUE(gPendingAsyncCalls.empty());
+}
+
+TEST_F(PCIeDiscoveryRetryTest, LateLearnReplyAfterRemovalDoesNotRequestSetup)
+{
+    device->addressError.reset();
+    startDiscovery();
+    ASSERT_EQ(gPendingAsyncCalls.size(), 1U);
+    ASSERT_STREQ(sd_bus_message_get_member(gPendingAsyncCalls[0].request),
+                 "LearnEndpoint");
+    device->remove();
+    ASSERT_EQ(gPendingAsyncCalls.size(), 2U);
+
+    driveAsyncCallAssignEndpoint(0, 1, "", false);
+
+    EXPECT_EQ(device->endpoint, endpoint);
+    EXPECT_FALSE(device->discoveryNeeded);
+    ASSERT_EQ(gPendingAsyncCalls.size(), 1U);
+    EXPECT_STREQ(sd_bus_message_get_member(gPendingAsyncCalls[0].request),
+                 "Remove");
+    driveAsyncCallSuccess();
 }
 
 TEST_F(PCIeDiscoveryRetryTest, InFlightProbeCannotRearmRetryAfterRemoval)
