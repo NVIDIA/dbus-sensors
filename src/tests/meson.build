@@ -204,7 +204,7 @@ if get_option('mctp').allowed()
             'filesystem_wrappers.cpp',
             'phosphor_logging_drain.cpp',
             cpp_args: boost_asio_test_backend_args + ['-fno-access-control'],
-            link_args: socket_wrap_link_args,
+            link_args: socket_wrap_link_args + ['-Wl,--wrap,epoll_ctl'],
             dependencies: [gmock_dep, ut_deps_list, utils_dep],
             implicit_include_directories: false,
             include_directories: '../mctp',

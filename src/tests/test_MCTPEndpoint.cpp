@@ -3,18 +3,21 @@
 #include "async_test_helpers.hpp"
 
 #include <dlfcn.h>
+#include <sys/epoll.h>
 #include <sys/stat.h>
 #include <systemd/sd-bus-protocol.h>
 #include <systemd/sd-bus.h>
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <boost/scope/scope_exit.hpp>
 #include <sdbusplus/bus.hpp>
 #include <sdbusplus/message.hpp>
 #include <sdbusplus/message/native_types.hpp>
 
 #include <array>
 #include <bit>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -8250,6 +8253,49 @@ class AsyncFixture : public FakeConnFixture
 namespace
 {
 
+struct EpollRegistrationFailure
+{
+    struct stat target{};
+    int rejectedFd = -1;
+};
+
+EpollRegistrationFailure*& epollRegistrationFailure()
+{
+    static EpollRegistrationFailure* failure = nullptr;
+    return failure;
+}
+
+} // namespace
+
+extern "C"
+{
+// NOLINTBEGIN(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,readability-identifier-naming)
+int __real_epoll_ctl(int epfd, int operation, int fd, epoll_event* event);
+
+int __wrap_epoll_ctl(int epfd, int operation, int fd, epoll_event* event)
+{
+    auto* failure = epollRegistrationFailure();
+    if (failure != nullptr && operation == EPOLL_CTL_ADD &&
+        failure->rejectedFd == -1)
+    {
+        struct stat opened{};
+        if (fstat(fd, &opened) == 0 &&
+            opened.st_dev == failure->target.st_dev &&
+            opened.st_ino == failure->target.st_ino)
+        {
+            failure->rejectedFd = fd;
+            errno = ENOSPC;
+            return -1;
+        }
+    }
+    return __real_epoll_ctl(epfd, operation, fd, event);
+}
+// NOLINTEND(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,readability-identifier-naming)
+} // extern "C"
+
+namespace
+{
+
 constexpr std::chrono::seconds lookupCompletionTimeout{2};
 
 class PCIeWithTestAddressLength : public PCIeMCTPDDevice
@@ -8490,6 +8536,38 @@ TEST_F(PCIeAssignmentTest, OpenFailureReportsActualError)
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(result.value_or(std::error_code{}),
               std::errc::too_many_symbolic_link_levels);
+    EXPECT_TRUE(gPendingAsyncCalls.empty());
+}
+
+TEST_F(PCIeAssignmentTest, FailedDescriptorAdoptionClosesFile)
+{
+    auto device = makeDevice();
+    writeLength("3");
+    EpollRegistrationFailure failure;
+    ASSERT_EQ(stat(device->lengthPath.c_str(), &failure.target), 0);
+
+    std::optional<std::error_code> result;
+    {
+        // Fail only the registration of this addr_len file.
+        [[maybe_unused]] const boost::scope::scope_exit clearFailure([] {
+            epollRegistrationFailure() = nullptr;
+        });
+        epollRegistrationFailure() = &failure;
+        device->setup([&result](const std::error_code& ec, const auto& ep) {
+            result = ec;
+            EXPECT_EQ(ep, nullptr);
+        });
+    }
+
+    ASSERT_GE(failure.rejectedFd, 0);
+    struct stat closed{};
+    const int status = fstat(failure.rejectedFd, &closed);
+    const int error = errno;
+    EXPECT_EQ(status, -1);
+    EXPECT_EQ(error, EBADF);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result.value_or(std::error_code{}),
+              std::errc::no_space_on_device);
     EXPECT_TRUE(gPendingAsyncCalls.empty());
 }
 
