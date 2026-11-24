@@ -29,7 +29,7 @@ IntelCPUMctpPowerSensor::IntelCPUMctpPowerSensor(
     std::vector<thresholds::Threshold>&& thresholdData) :
     Sensor(escapeName(sensorName), std::move(thresholdData),
            sensorConfiguration, "XeonCPU", false, false, maxPowerW, minPowerW,
-           conn, PowerState::on),
+           conn, PowerState::biosPost),
     objServer(objectServer)
 {
     std::string path = "/xyz/openbmc_project/sensors/power/" + name;

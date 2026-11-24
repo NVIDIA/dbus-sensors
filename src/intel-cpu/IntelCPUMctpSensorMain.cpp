@@ -393,8 +393,8 @@ void createSensors(const DiscoveryContext& ctx)
 // MCTP endpoints come and go across host power cycles, which leaves the
 // AF_MCTP socket bound to stale routing. Re-instantiate the MctpRequester so it
 // opens a fresh socket, then re-point the (persistent) sensors at it — they
-// show Available=false while the host is off and resume on the new socket when
-// it returns.
+// show Available=false until the host reaches POST complete, then resume on the
+// new socket.
 void rescan(boost::asio::io_context& io,
             sdbusplus::asio::object_server& objectServer,
             const std::shared_ptr<sdbusplus::asio::connection>& conn,

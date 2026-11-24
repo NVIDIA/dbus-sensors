@@ -29,7 +29,7 @@ IntelCPUMctpTempSensor::IntelCPUMctpTempSensor(
     std::vector<thresholds::Threshold>&& thresholdData) :
     Sensor(escapeName(sensorName), std::move(thresholdData),
            sensorConfiguration, "XeonCPU", false, false, maxTempC, minTempC,
-           conn, PowerState::on),
+           conn, PowerState::biosPost),
     objServer(objectServer)
 {
     std::string path = "/xyz/openbmc_project/sensors/temperature/" + name;

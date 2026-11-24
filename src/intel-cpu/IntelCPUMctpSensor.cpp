@@ -146,7 +146,7 @@ void IntelCPUMctpSensor::restartRead()
 
 void IntelCPUMctpSensor::setupRead()
 {
-    if (!readingStateGood(PowerState::on))
+    if (!readingStateGood(PowerState::biosPost))
     {
         markAllUnavailable();
         restartRead();
