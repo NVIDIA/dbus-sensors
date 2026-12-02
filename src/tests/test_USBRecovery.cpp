@@ -1393,3 +1393,17 @@ TEST(USBRecoveryHasRecoveryInterface, BothDescriptorFetchesFailReturnsFalse)
     // No descriptor obtained → nothing to free.
     EXPECT_EQ(gFreeConfigCount, 0);
 }
+
+TEST(USBRecoveryAttachmentId, MissingInterfaceIsAbsent)
+{
+    LibusbUSBRecovery recovery;
+    EXPECT_FALSE(recovery.attachmentId("no-such-iface0").has_value());
+}
+
+TEST(USBRecoveryAttachmentId, PresentInterfaceHasIfindex)
+{
+    LibusbUSBRecovery recovery;
+    auto id = recovery.attachmentId("lo");
+    ASSERT_TRUE(id.has_value());
+    EXPECT_NE(id.value_or(0U), 0U);
+}

@@ -127,7 +127,13 @@ class MCTPReactor : public std::enable_shared_from_this<MCTPReactor>
 
     // Map to track failure counts for each device
     std::map<std::shared_ptr<MCTPDevice>, int> failureCounts;
-    std::map<std::shared_ptr<MCTPDevice>, int> usbSetupFailureCounts;
+    struct UsbSetupFailureStreak
+    {
+        int failures = 0;
+        unsigned int attachment = 0;
+    };
+    std::map<std::shared_ptr<MCTPDevice>, UsbSetupFailureStreak>
+        usbSetupFailureCounts;
     std::map<std::string, std::shared_ptr<EndpointGeneration>>
         trackedEndpointGenerations;
 

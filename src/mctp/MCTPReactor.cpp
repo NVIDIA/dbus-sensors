@@ -69,7 +69,32 @@ void MCTPReactor::trackUsbSetupFailure(const std::shared_ptr<MCTPDevice>& dev)
         return;
     }
 
-    int& failures = usbSetupFailureCounts[dev];
+    // Only count failures against one USB attachment; a clear-halt needs the
+    // device present and a fresh enumeration has already reset its USB stack.
+    std::optional<unsigned int> attachment = 0U;
+    if (usbRecovery)
+    {
+        attachment = usbRecovery->attachmentId(usbDevice->getInterface());
+    }
+    if (!attachment)
+    {
+        debug(
+            "USB interface {USB_INTERFACE} is absent; not counting setup failure",
+            "USB_INTERFACE", usbDevice->getInterface());
+        usbSetupFailureCounts.erase(dev);
+        return;
+    }
+
+    auto& streak = usbSetupFailureCounts[dev];
+    if (streak.failures > 0 && streak.attachment != *attachment)
+    {
+        info(
+            "USB interface {USB_INTERFACE} re-enumerated; restarting setup failure count",
+            "USB_INTERFACE", usbDevice->getInterface());
+        streak.failures = 0;
+    }
+    streak.attachment = *attachment;
+    int& failures = streak.failures;
     failures++;
     info(
         "USB setup failure recorded for interface {USB_INTERFACE}: count {FAILURE_COUNT}/{FAILURE_THRESHOLD}",

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <string>
 
 class USBRecovery
@@ -9,6 +10,12 @@ class USBRecovery
 
     virtual bool clearBulkOutHalt(const std::string& interface,
                                   std::string& status) = 0;
+
+    virtual std::optional<unsigned int> attachmentId(
+        const std::string& /*interface*/) const
+    {
+        return 0U;
+    }
 };
 
 class LibusbUSBRecovery : public USBRecovery
@@ -18,4 +25,6 @@ class LibusbUSBRecovery : public USBRecovery
 
     bool clearBulkOutHalt(const std::string& interface,
                           std::string& status) override;
+    std::optional<unsigned int> attachmentId(
+        const std::string& interface) const override;
 };

@@ -275,6 +275,18 @@ class MockUSBRecovery : public USBRecovery
                 (override));
 };
 
+class AttachmentUSBRecovery : public MockUSBRecovery
+{
+  public:
+    std::optional<unsigned int> current = 1U;
+
+    std::optional<unsigned int> attachmentId(
+        const std::string& /*interface*/) const override
+    {
+        return current;
+    }
+};
+
 class MockIstRecovery : public IstRecovery
 {
   public:
@@ -1148,6 +1160,108 @@ TEST(MCTPReactor, usbFailureStreakResetsAfterSuccessfulSetup)
     reactor->tick(); // failure 5 -> recovery
 
     reactor->unmanageMCTPDevice(sdbusplus::object_path("/test/usb-reset"));
+}
+
+TEST(MCTPReactor, usbFailureStreakRestartsAfterReenumeration)
+{
+    MockAssociationServer assoc{};
+    auto recovery = std::make_unique<AttachmentUSBRecovery>();
+    auto* recoveryPtr = recovery.get();
+    auto reactor = std::make_shared<MCTPReactor>(assoc, std::move(recovery));
+    reactor->setAutoUSBRecoveryEnabled(true);
+    auto device = std::make_shared<TestUSBMCTPDDevice>("usb-reenum");
+
+    device->setupHandler = [](auto&& added) {
+        std::forward<decltype(added)>(
+            added)(std::make_error_code(std::errc::timed_out), nullptr);
+    };
+
+    EXPECT_CALL(*recoveryPtr, clearBulkOutHalt(testing::_, testing::_))
+        .Times(0);
+    EXPECT_CALL(assoc, associate(testing::_, testing::_)).Times(0);
+    EXPECT_CALL(assoc, disassociate(testing::_)).Times(0);
+
+    reactor->manageMCTPDevice("/test/usb-reenum", device); // failure 1
+    reactor->tick();                                       // failure 2
+    reactor->tick();                                       // failure 3
+    reactor->tick();                                       // failure 4
+
+    recoveryPtr->current = 2U;                             // re-enumerated
+    reactor->tick(); // failure 1 on the new attachment
+    reactor->tick(); // failure 2
+    reactor->tick(); // failure 3
+    reactor->tick(); // failure 4
+    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(recoveryPtr));
+
+    EXPECT_CALL(*recoveryPtr, clearBulkOutHalt("usb-reenum", testing::_))
+        .WillOnce(testing::DoAll(testing::SetArgReferee<1>("cleared"),
+                                 testing::Return(true)));
+    reactor->tick(); // failure 5 -> recovery
+
+    reactor->unmanageMCTPDevice(sdbusplus::object_path("/test/usb-reenum"));
+}
+
+TEST(MCTPReactor, usbFailuresNotCountedWhileInterfaceAbsent)
+{
+    MockAssociationServer assoc{};
+    auto recovery = std::make_unique<AttachmentUSBRecovery>();
+    auto* recoveryPtr = recovery.get();
+    auto reactor = std::make_shared<MCTPReactor>(assoc, std::move(recovery));
+    reactor->setAutoUSBRecoveryEnabled(true);
+    auto device = std::make_shared<TestUSBMCTPDDevice>("usb-absent");
+
+    device->setupHandler = [](auto&& added) {
+        std::forward<decltype(added)>(
+            added)(std::make_error_code(std::errc::timed_out), nullptr);
+    };
+
+    EXPECT_CALL(*recoveryPtr, clearBulkOutHalt(testing::_, testing::_))
+        .Times(0);
+    EXPECT_CALL(assoc, associate(testing::_, testing::_)).Times(0);
+    EXPECT_CALL(assoc, disassociate(testing::_)).Times(0);
+
+    // Failures in recovery mode, then the host powers off.
+    reactor->manageMCTPDevice("/test/usb-absent", device); // failure 1
+    reactor->tick();                                       // failure 2
+    reactor->tick();                                       // failure 3
+    recoveryPtr->current = std::nullopt;
+    for (int i = 0; i < 10; i++)
+    {
+        reactor->tick(); // not counted
+    }
+
+    // The CPU boots on the same ifindex value; the earlier streak is gone.
+    recoveryPtr->current = 1U;
+    reactor->tick(); // failure 1
+    reactor->tick(); // failure 2
+    reactor->tick(); // failure 3
+    reactor->tick(); // failure 4
+
+    reactor->unmanageMCTPDevice(sdbusplus::object_path("/test/usb-absent"));
+}
+
+TEST(MCTPReactor, usbFailuresHandledWithoutRecoveryBackend)
+{
+    MockAssociationServer assoc{};
+    auto reactor = std::make_shared<MCTPReactor>(assoc, nullptr);
+    reactor->setAutoUSBRecoveryEnabled(true);
+    auto device = std::make_shared<TestUSBMCTPDDevice>("usb-no-backend");
+
+    device->setupHandler = [](auto&& added) {
+        std::forward<decltype(added)>(
+            added)(std::make_error_code(std::errc::timed_out), nullptr);
+    };
+
+    EXPECT_CALL(assoc, associate(testing::_, testing::_)).Times(0);
+    EXPECT_CALL(assoc, disassociate(testing::_)).Times(0);
+
+    reactor->manageMCTPDevice("/test/usb-no-backend", device); // failure 1
+    reactor->tick();                                           // failure 2
+    reactor->tick();                                           // failure 3
+    reactor->tick();                                           // failure 4
+    reactor->tick(); // failure 5 -> no backend, recovery fails
+
+    reactor->unmanageMCTPDevice(sdbusplus::object_path("/test/usb-no-backend"));
 }
 
 TEST(MCTPReactor, nonUsbFailuresDoNotTriggerUsbRecovery)
