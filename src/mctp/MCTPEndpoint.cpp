@@ -21,13 +21,16 @@
 #include <sdbusplus/message/native_types.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
+#include <cerrno>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
@@ -437,7 +440,7 @@ void MCTPDDevice::performDiscovery()
              "INTERFACE", self->interface, "EID", eid);
         self->connection->async_method_call(callback, mctpdBusName, path,
                                             mctpdControlInterface, dbusMethod,
-                                            self->physaddr);
+                                            self->physicalAddress());
     };
 
     const uint8_t eid = this->endpoint->eid();
@@ -1020,7 +1023,7 @@ void MCTPDDevice::setup(
         connection->async_method_call(
             onSetup, mctpdBusName,
             mctpdControlPath + std::string("/interfaces/") + interface,
-            mctpdControlInterface, "AssignEndpointStatic", physaddr,
+            mctpdControlInterface, "AssignEndpointStatic", physicalAddress(),
             staticEID.value(),
             static_cast<uint8_t>(bridgePoolStartEid.value_or(0)),
             ignoreEids.value_or(std::vector<uint8_t>{}),
@@ -1031,7 +1034,7 @@ void MCTPDDevice::setup(
         connection->async_method_call(
             onSetup, mctpdBusName,
             mctpdControlPath + std::string("/interfaces/") + interface,
-            mctpdControlInterface, "AssignEndpoint", physaddr);
+            mctpdControlInterface, "AssignEndpoint", physicalAddress());
     }
 }
 
@@ -2772,6 +2775,121 @@ std::shared_ptr<XROTMCTPDDevice> XROTMCTPDDevice::from(
 }
 
 /* MCTP PCIe */
+std::vector<uint8_t> PCIeMCTPDDevice::formatPhysicalAddress(
+    const std::vector<uint8_t>& bdf, std::size_t addressLength)
+{
+    if (bdf.size() != 2)
+    {
+        throw std::system_error(
+            std::make_error_code(std::errc::invalid_argument),
+            "PCIe BDF must contain two bytes");
+    }
+    if (addressLength == 2)
+    {
+        // aspeed-mctp-ctrl derives the routing type from the BDF itself.
+        return bdf;
+    }
+    if (addressLength != 3)
+    {
+        throw std::system_error(
+            std::make_error_code(std::errc::operation_not_supported),
+            "Unsupported PCIe physical address length: " +
+                std::to_string(addressLength));
+    }
+
+    // DSP0238 Table 1 defines the PCIe VDM routing encodings. The three-byte
+    // address uses the same BDF-to-route mapping as aspeed-mctp-ctrl.
+    constexpr uint8_t routeToRootComplex = 0x00;
+    constexpr uint8_t routeById = 0x02;
+    constexpr uint8_t broadcastFromRootComplex = 0x03;
+    uint8_t routingType = routeById;
+    if (bdf[0] == 0x00 && bdf[1] == 0x00)
+    {
+        routingType = routeToRootComplex;
+    }
+    else if (bdf[0] == 0xff && bdf[1] == 0xff)
+    {
+        routingType = broadcastFromRootComplex;
+    }
+    return {routingType, bdf[0], bdf[1]};
+}
+
+static std::size_t readPcieAddressLength(const std::filesystem::path& path)
+{
+    errno = 0;
+    std::ifstream file(path);
+    if (!file.is_open())
+    {
+        std::error_code ec(errno, std::generic_category());
+        if (ec == std::errc::no_such_file_or_directory)
+        {
+            ec = std::make_error_code(std::errc::no_such_device);
+        }
+        throw std::system_error(
+            ec ? ec : std::make_error_code(std::errc::io_error), path.string());
+    }
+
+    // The kernel exposes one newline-terminated decimal value.
+    std::array<char, 16> buffer{};
+    file.read(buffer.data(), buffer.size());
+    if (file.bad())
+    {
+        throw std::system_error(std::make_error_code(std::errc::io_error),
+                                path.string());
+    }
+    std::string_view value(buffer.data(),
+                           static_cast<std::size_t>(file.gcount()));
+    if (file.eof() && value.ends_with('\n'))
+    {
+        value.remove_suffix(1);
+        const auto* end = value.data() + value.size();
+        std::size_t length{};
+        const auto [ptr, ec] = std::from_chars(value.data(), end, length);
+        if (ec == std::errc{} && ptr == end)
+        {
+            return length;
+        }
+    }
+    throw std::system_error(std::make_error_code(std::errc::invalid_argument),
+                            path.string());
+}
+
+std::filesystem::path PCIeMCTPDDevice::addressLengthPath() const
+{
+    return std::filesystem::path("/sys/class/net") / interface / "addr_len";
+}
+
+void PCIeMCTPDDevice::setup(
+    std::function<void(const std::error_code& ec,
+                       const std::shared_ptr<MCTPEndpoint>& ep)>&& added)
+{
+    if (!connection)
+    {
+        added(std::make_error_code(std::errc::not_connected), {});
+        return;
+    }
+
+    // While an endpoint exists, rediscovery uses the address that established
+    // it. After a failed assignment or removal, resolve the binding again.
+    if (!endpoint)
+    {
+        try
+        {
+            physicalAddressBytes = formatPhysicalAddress(
+                physaddr, readPcieAddressLength(addressLengthPath()));
+        }
+        catch (const std::system_error& ex)
+        {
+            debug(
+                "Cannot resolve PCIe physical address for {INTERFACE}: {ERROR}",
+                "INTERFACE", interface, "ERROR", ex.what());
+            added(ex.code(), {});
+            return;
+        }
+    }
+    MCTPDDevice::setup(std::move(added));
+}
+
 std::optional<SensorBaseConfigMap> PCIeMCTPDDevice::match(
     const SensorData& config)
 {

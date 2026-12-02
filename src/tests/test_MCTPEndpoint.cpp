@@ -670,6 +670,58 @@ TEST(XROTMCTPDDevice, fromValidMinimalConfig)
     EXPECT_EQ(device->getInterface(), "xrot0");
 }
 
+TEST(PCIeMCTPDDevice, twoBytePhysicalAddressPreservesBdf)
+{
+    for (const auto& bdf :
+         {std::vector<uint8_t>{0xa0, 0x00}, std::vector<uint8_t>{0x00, 0x00},
+          std::vector<uint8_t>{0xff, 0xff}})
+    {
+        EXPECT_EQ(PCIeMCTPDDevice::formatPhysicalAddress(bdf, 2), bdf);
+    }
+}
+
+TEST(PCIeMCTPDDevice, threeBytePhysicalAddressIncludesRoutingType)
+{
+    EXPECT_EQ(PCIeMCTPDDevice::formatPhysicalAddress({0xa0, 0x00}, 3),
+              (std::vector<uint8_t>{0x02, 0xa0, 0x00}));
+    EXPECT_EQ(PCIeMCTPDDevice::formatPhysicalAddress({0x00, 0x00}, 3),
+              (std::vector<uint8_t>{0x00, 0x00, 0x00}));
+    EXPECT_EQ(PCIeMCTPDDevice::formatPhysicalAddress({0xff, 0xff}, 3),
+              (std::vector<uint8_t>{0x03, 0xff, 0xff}));
+    EXPECT_EQ(PCIeMCTPDDevice::formatPhysicalAddress({0x00, 0x01}, 3),
+              (std::vector<uint8_t>{0x02, 0x00, 0x01}));
+    EXPECT_EQ(PCIeMCTPDDevice::formatPhysicalAddress({0xff, 0x00}, 3),
+              (std::vector<uint8_t>{0x02, 0xff, 0x00}));
+}
+
+TEST(PCIeMCTPDDevice, physicalAddressRejectsUnsupportedLengths)
+{
+    for (std::size_t length : {0, 1, 4, 6})
+    {
+        try
+        {
+            PCIeMCTPDDevice::formatPhysicalAddress({0xa0, 0x00}, length);
+            FAIL() << "Accepted physical address length " << length;
+        }
+        catch (const std::system_error& ex)
+        {
+            EXPECT_EQ(ex.code(), std::errc::operation_not_supported);
+        }
+    }
+}
+
+TEST(PCIeMCTPDDevice, physicalAddressRejectsMalformedBdf)
+{
+    for (const auto& bdf : {std::vector<uint8_t>{}, std::vector<uint8_t>{0xa0},
+                            std::vector<uint8_t>{0x02, 0xa0, 0x00}})
+    {
+        EXPECT_THROW(PCIeMCTPDDevice::formatPhysicalAddress(bdf, 2),
+                     std::system_error);
+        EXPECT_THROW(PCIeMCTPDDevice::formatPhysicalAddress(bdf, 3),
+                     std::system_error);
+    }
+}
+
 TEST(PCIeMCTPDDevice, matchEmptyConfig)
 {
     SensorData config{};
@@ -8182,6 +8234,306 @@ class AsyncFixture : public FakeConnFixture
     }
 };
 
+class PCIeWithTestAddressLength : public PCIeMCTPDDevice
+{
+  public:
+    using PCIeMCTPDDevice::PCIeMCTPDDevice;
+    std::filesystem::path lengthPath;
+
+  private:
+    std::filesystem::path addressLengthPath() const override
+    {
+        return lengthPath;
+    }
+};
+
+class PCIeAssignmentTest : public AsyncFixture
+{
+  protected:
+    std::filesystem::path directory;
+
+    void SetUp() override
+    {
+        AsyncFixture::SetUp();
+        auto pattern = (std::filesystem::temp_directory_path() /
+                        "mctp-pcie-address-XXXXXX")
+                           .string();
+        ASSERT_NE(mkdtemp(pattern.data()), nullptr);
+        directory = pattern;
+    }
+
+    void TearDown() override
+    {
+        if (!directory.empty())
+        {
+            std::filesystem::remove_all(directory);
+        }
+        AsyncFixture::TearDown();
+    }
+
+    std::shared_ptr<PCIeWithTestAddressLength> makeDevice(
+        std::optional<uint8_t> staticEid = std::nullopt)
+    {
+        auto device = std::make_shared<PCIeWithTestAddressLength>(
+            conn, "pcie-assignment", "mctppci0",
+            std::vector<uint8_t>{0xa0, 0x00}, staticEid);
+        device->lengthPath = directory / "addr_len";
+        return device;
+    }
+
+    void writeLength(const std::string& value)
+    {
+        std::ofstream file(directory / "addr_len");
+        if (!value.empty())
+        {
+            file << value << '\n';
+        }
+        ASSERT_TRUE(file.good()) << "Failed to write fixture addr_len";
+        file.close();
+        ASSERT_TRUE(file.good()) << "Failed to close fixture addr_len";
+    }
+
+    static void expectAddress(const char* method,
+                              const std::vector<uint8_t>& expectedAddress,
+                              std::optional<uint8_t> staticEid = std::nullopt)
+    {
+        ASSERT_EQ(gPendingAsyncCalls.size(), 1U);
+        auto* request = gPendingAsyncCalls.front().request;
+        EXPECT_STREQ(sd_bus_message_get_member(request), method);
+        ASSERT_GE(sd_bus_message_rewind(request, true), 0);
+        const void* data = nullptr;
+        std::size_t length = 0;
+        ASSERT_GT(sd_bus_message_read_array(request, 'y', &data, &length), 0);
+        ASSERT_EQ(length, expectedAddress.size());
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        EXPECT_EQ((std::vector<uint8_t>{bytes, bytes + length}),
+                  expectedAddress);
+        if (staticEid)
+        {
+            uint8_t requestedEid = 0;
+            ASSERT_GT(sd_bus_message_read_basic(request, 'y', &requestedEid),
+                      0);
+            EXPECT_EQ(requestedEid, *staticEid);
+        }
+    }
+
+    static void assign(const std::shared_ptr<PCIeMCTPDDevice>& device,
+                       const std::vector<uint8_t>& address,
+                       std::optional<uint8_t> staticEid = std::nullopt)
+    {
+        bool completed = false;
+        device->setup([&completed](const std::error_code& ec, const auto& ep) {
+            EXPECT_FALSE(ec);
+            ASSERT_NE(ep, nullptr);
+            EXPECT_EQ(ep->eid(), 10);
+            completed = true;
+        });
+        ASSERT_NO_FATAL_FAILURE(
+            expectAddress(staticEid ? "AssignEndpointStatic" : "AssignEndpoint",
+                          address, staticEid));
+        driveAsyncCallAssignEndpoint(
+            10, 1, "/au/com/codeconstruct/mctp1/networks/1/endpoints/10", true);
+        EXPECT_TRUE(completed);
+    }
+
+    static void expectSetupError(const std::shared_ptr<PCIeMCTPDDevice>& device,
+                                 std::errc expectedError)
+    {
+        std::optional<std::error_code> result;
+        device->setup([&result](const std::error_code& ec, const auto& ep) {
+            result = ec;
+            EXPECT_EQ(ep, nullptr);
+        });
+        EXPECT_EQ(result,
+                  std::make_optional(std::make_error_code(expectedError)));
+        EXPECT_TRUE(gPendingAsyncCalls.empty());
+    }
+};
+
+TEST_F(PCIeAssignmentTest, DynamicAssignmentSendsBothKernelAddressFormats)
+{
+    writeLength("2");
+    assign(makeDevice(), {0xa0, 0x00});
+    writeLength("3");
+    assign(makeDevice(), {0x02, 0xa0, 0x00});
+}
+
+TEST_F(PCIeAssignmentTest, StaticAssignmentSendsBothKernelAddressFormats)
+{
+    writeLength("2");
+    assign(makeDevice(10), {0xa0, 0x00}, 10);
+    writeLength("3");
+    assign(makeDevice(10), {0x02, 0xa0, 0x00}, 10);
+}
+
+TEST_F(PCIeAssignmentTest, LateInterfaceCanRetryWithoutChangingIdentity)
+{
+    auto device = makeDevice();
+    const auto originalId = device->id();
+
+    expectSetupError(device, std::errc::no_such_device);
+    writeLength("3");
+    assign(device, {0x02, 0xa0, 0x00});
+    EXPECT_EQ(device->id(), originalId);
+}
+
+TEST_F(PCIeAssignmentTest, DefaultPathReportsMissingInterface)
+{
+    const auto interface = directory.filename().string();
+    const auto netdevPath = std::filesystem::path("/sys/class/net") / interface;
+    ASSERT_FALSE(std::filesystem::exists(netdevPath));
+    auto device = std::make_shared<PCIeMCTPDDevice>(
+        conn, "missing-pcie", interface, std::vector<uint8_t>{0xa0, 0x00});
+
+    EXPECT_EQ(device->addressLengthPath(), netdevPath / "addr_len");
+    expectSetupError(device, std::errc::no_such_device);
+}
+
+TEST_F(PCIeAssignmentTest, SetupRequiresBusConnection)
+{
+    auto device = std::make_shared<PCIeMCTPDDevice>(
+        nullptr, "disconnected-pcie", "mctppci0",
+        std::vector<uint8_t>{0xa0, 0x00});
+
+    expectSetupError(device, std::errc::not_connected);
+}
+
+TEST_F(PCIeAssignmentTest, AddressLengthOpenFailurePreservesError)
+{
+    auto device = makeDevice();
+    std::filesystem::create_symlink(device->lengthPath.filename(),
+                                    device->lengthPath);
+
+    expectSetupError(device, std::errc::too_many_symbolic_link_levels);
+}
+
+TEST_F(PCIeAssignmentTest, AddressLengthReadFailureReportsIoError)
+{
+    auto device = makeDevice();
+    ASSERT_TRUE(std::filesystem::create_directory(device->lengthPath));
+
+    expectSetupError(device, std::errc::io_error);
+}
+
+TEST_F(PCIeAssignmentTest, InvalidAddressLengthStopsBeforeAssignment)
+{
+    auto device = makeDevice();
+    for (const auto* value : {"", "unreadable", "3junk", "1234567890123456"})
+    {
+        writeLength(value);
+        expectSetupError(device, std::errc::invalid_argument);
+    }
+    writeLength("4");
+    expectSetupError(device, std::errc::operation_not_supported);
+}
+
+TEST_F(PCIeAssignmentTest, FailedAssignmentRereadsAddressLength)
+{
+    auto device = makeDevice();
+    writeLength("2");
+    bool failed = false;
+    device->setup([&failed](const std::error_code& ec, const auto& ep) {
+        EXPECT_TRUE(ec);
+        EXPECT_EQ(ep, nullptr);
+        failed = true;
+    });
+    ASSERT_NO_FATAL_FAILURE(expectAddress("AssignEndpoint", {0xa0, 0x00}));
+    driveAsyncCallError();
+    ASSERT_TRUE(failed);
+
+    writeLength("3");
+    assign(device, {0x02, 0xa0, 0x00});
+}
+
+TEST_F(PCIeAssignmentTest, RepeatedSetupUsesEstablishedAddress)
+{
+    auto device = makeDevice();
+    writeLength("3");
+    ASSERT_NO_FATAL_FAILURE(assign(device, {0x02, 0xa0, 0x00}));
+    const auto established = device->endpoint;
+    ASSERT_TRUE(std::filesystem::remove(device->lengthPath));
+
+    bool completed = false;
+    device->setup([&completed](const std::error_code& ec, const auto& ep) {
+        EXPECT_FALSE(ec);
+        EXPECT_EQ(ep, nullptr);
+        completed = true;
+    });
+    ASSERT_NO_FATAL_FAILURE(
+        expectAddress("AssignEndpoint", {0x02, 0xa0, 0x00}));
+    driveAsyncCallAssignEndpoint(
+        10, 1, "/au/com/codeconstruct/mctp1/networks/1/endpoints/10", false);
+    EXPECT_TRUE(completed);
+    EXPECT_EQ(device->endpoint, established);
+}
+
+TEST_F(PCIeAssignmentTest, EndpointLossDuringBridgeProbeRequestsSetup)
+{
+    auto device = makeDevice();
+    writeLength("3");
+    ASSERT_NO_FATAL_FAILURE(assign(device, {0x02, 0xa0, 0x00}));
+
+    bool requested = false;
+    device->setRequestSetupCallback([&requested, &device](const auto& found) {
+        EXPECT_EQ(found, device);
+        requested = true;
+        expectSetupError(device, std::errc::no_such_device);
+    });
+    device->performDiscovery();
+    ASSERT_EQ(gPendingAsyncCalls.size(), 1U);
+    ASSERT_TRUE(std::filesystem::remove(device->lengthPath));
+    device->onEndpointMissing(device->endpoint.get());
+    ASSERT_EQ(device->endpoint, nullptr);
+
+    driveAsyncCallUnknownInterface();
+    EXPECT_TRUE(requested);
+    EXPECT_TRUE(gPendingAsyncCalls.empty());
+}
+
+TEST_F(PCIeAssignmentTest, MalformedLearnReplyPreservesEndpoint)
+{
+    auto device = makeDevice();
+    writeLength("3");
+    ASSERT_NO_FATAL_FAILURE(assign(device, {0x02, 0xa0, 0x00}));
+    const auto established = device->endpoint;
+    device->setRequestSetupCallback([](const auto&) {
+        ADD_FAILURE() << "Unexpected setup request";
+    });
+
+    device->performDiscovery();
+    ASSERT_EQ(gPendingAsyncCalls.size(), 1U);
+    driveAsyncCallUnknownInterface();
+    ASSERT_NO_FATAL_FAILURE(expectAddress("LearnEndpoint", {0x02, 0xa0, 0x00}));
+    driveAsyncCallStringVariant("unexpected reply type");
+
+    EXPECT_EQ(device->endpoint, established);
+    EXPECT_TRUE(gPendingAsyncCalls.empty());
+}
+
+TEST_F(PCIeAssignmentTest, RediscoveryUsesCachedAddressUntilEndpointRemoval)
+{
+    auto device = makeDevice();
+    writeLength("3");
+    ASSERT_NO_FATAL_FAILURE(assign(device, {0x02, 0xa0, 0x00}));
+
+    ASSERT_TRUE(std::filesystem::remove(device->lengthPath));
+    device->setRequestSetupCallback([](const auto&) {
+        ADD_FAILURE() << "Unexpected setup request";
+    });
+    device->performDiscovery();
+    ASSERT_EQ(gPendingAsyncCalls.size(), 1U);
+    driveAsyncCallUnknownInterface();
+    ASSERT_NO_FATAL_FAILURE(expectAddress("LearnEndpoint", {0x02, 0xa0, 0x00}));
+    driveAsyncCallAssignEndpoint(
+        10, 1, "/au/com/codeconstruct/mctp1/networks/1/endpoints/10", false);
+
+    ASSERT_NE(device->endpoint, nullptr);
+    device->onEndpointMissing(device->endpoint.get());
+    ASSERT_EQ(device->endpoint, nullptr);
+    writeLength("2");
+    assign(device, {0xa0, 0x00});
+}
+
 // ===========================================================================
 // Group G148: setup() — onSetup success path with staticEID
 // (AssignEndpointStatic) MCTPEndpoint.cpp lines 636-682: onSetup lambda
@@ -12686,6 +13038,13 @@ TEST_F(AsyncFixture, G351_performDiscoveryEndpointSetCallbackLearnEndpointError)
     // Drive explicit missing bridge interface. This should queue LearnEndpoint.
     driveAsyncCallUnknownInterface();
     ASSERT_EQ(gPendingAsyncCalls.size(), 1U);
+    auto* request = gPendingAsyncCalls.front().request;
+    ASSERT_GE(sd_bus_message_rewind(request, true), 0);
+    const void* data = nullptr;
+    std::size_t length = 0;
+    ASSERT_GT(sd_bus_message_read_array(request, 'y', &data, &length), 0);
+    ASSERT_EQ(length, 1U);
+    EXPECT_EQ(*static_cast<const uint8_t*>(data), 0x20);
 
     // Drive LearnEndpoint with an error reply.
     driveAsyncCallError();

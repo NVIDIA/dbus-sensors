@@ -8,8 +8,10 @@
 #include <sdbusplus/message/native_types.hpp>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -451,6 +453,12 @@ class MCTPDDevice :
     const std::vector<uint8_t> physaddr;
     std::shared_ptr<MCTPDEndpoint> endpoint;
 
+    // Address sent to mctpd. Device identity uses the configured physaddr.
+    virtual const std::vector<uint8_t>& physicalAddress() const
+    {
+        return physaddr;
+    }
+
     // Callback to request setup through the reactor
     std::function<void(const std::shared_ptr<MCTPDDevice>&)>
         requestSetupCallback;
@@ -797,6 +805,20 @@ class PCIeMCTPDDevice : public MCTPDDevice
     {}
     ~PCIeMCTPDDevice() override = default;
 
+    void setup(std::function<void(const std::error_code& ec,
+                                  const std::shared_ptr<MCTPEndpoint>& ep)>&&
+                   added) override;
+
   private:
+    const std::vector<uint8_t>& physicalAddress() const override
+    {
+        return physicalAddressBytes;
+    }
+
+    virtual std::filesystem::path addressLengthPath() const;
+    static std::vector<uint8_t> formatPhysicalAddress(
+        const std::vector<uint8_t>& bdf, std::size_t addressLength);
+
+    std::vector<uint8_t> physicalAddressBytes;
     static constexpr const char* configType = "MCTPPCIeTarget";
 };
