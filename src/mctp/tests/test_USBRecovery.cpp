@@ -919,3 +919,17 @@ extern "C" void __wrap_libusb_free_config_descriptor(
 // NOLINTEND(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,readability-identifier-naming,cppcoreguidelines-pro-type-reinterpret-cast,performance-no-int-to-ptr)
 
 // NOLINTEND(misc-include-cleaner)
+
+TEST(USBRecoveryAttachmentId, MissingInterfaceIsAbsent)
+{
+    LibusbUSBRecovery recovery;
+    EXPECT_FALSE(recovery.attachmentId("no-such-iface0").has_value());
+}
+
+TEST(USBRecoveryAttachmentId, PresentInterfaceHasIfindex)
+{
+    LibusbUSBRecovery recovery;
+    auto id = recovery.attachmentId("lo");
+    ASSERT_TRUE(id.has_value());
+    EXPECT_NE(id.value_or(0U), 0U);
+}

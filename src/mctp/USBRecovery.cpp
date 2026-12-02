@@ -3,6 +3,7 @@
 #include "LibusbSystem.hpp"
 
 #include <fcntl.h>
+#include <net/if.h>
 #include <unistd.h>
 
 #include <phosphor-logging/lg2.hpp>
@@ -604,6 +605,17 @@ bool clearHaltOnHandle(libusb_device_handle* handle,
 }
 
 } // namespace
+
+std::optional<unsigned int> LibusbUSBRecovery::attachmentId(
+    const std::string& interface) const
+{
+    unsigned int ifindex = if_nametoindex(interface.c_str());
+    if (ifindex == 0)
+    {
+        return std::nullopt;
+    }
+    return ifindex;
+}
 
 bool LibusbUSBRecovery::clearBulkOutHalt(const std::string& interface,
                                          std::string& status)
