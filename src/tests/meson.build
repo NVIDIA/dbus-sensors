@@ -25,17 +25,6 @@ ut_deps_list += default_deps
 src_inc = include_directories('..')
 
 test(
-    'test_leak_latch',
-    executable(
-        'test_leak_latch',
-        'test_LeakLatch.cpp',
-        dependencies: ut_deps_list,
-        implicit_include_directories: false,
-        include_directories: src_inc,
-    ),
-)
-
-test(
     'test_utils',
     executable(
         'test_utils',

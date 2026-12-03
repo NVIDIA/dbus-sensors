@@ -16,7 +16,6 @@
  */
 #pragma once
 
-#include "LeakLatch.hpp"
 #include "Utils.hpp"
 
 #include <boost/asio/io_context.hpp>
@@ -65,7 +64,7 @@ class DiscreteLeakDetectSensor :
 
   private:
     int getLeakInfo();
-    static int readLeakValue(const std::string& filePath, bool& valid);
+    static int readLeakValue(const std::string& filePath);
     static std::string getLeakLevelStatusName(LeakLevel leaklevel);
     static std::string getLeakLevelStateString(LeakLevel leaklevel);
     static std::string getLeakResourceStatusName(LeakLevel leaklevel);
@@ -82,7 +81,6 @@ class DiscreteLeakDetectSensor :
     bool criticalReactionTriggersShutdown() const;
     unsigned int effectiveShutdownDelaySeconds() const;
     void cancelPendingShutdown();
-    void updateLeakLatch();
 
     sdbusplus::asio::object_server& objServer;
     boost::asio::steady_timer waitTimer;
@@ -111,6 +109,4 @@ class DiscreteLeakDetectSensor :
     std::string warningReactionType_{"None"};
     double policyReactionDelaySeconds_{0.0};
     bool leakPolicyPropsLoaded_{false};
-    bool leakLatchWriteFailed_{false};
-    bool leakReadValid_{false};
 };

@@ -19,10 +19,6 @@
 
 #include "Utils.hpp"
 
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <boost/asio/error.hpp>
 #include <boost/asio/io_context.hpp>
 #include <sdbusplus/asio/connection.hpp>
@@ -39,7 +35,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -202,35 +197,20 @@ DiscreteLeakDetectSensor::~DiscreteLeakDetectSensor()
               << " with uid " << uid << "\n";
 }
 
-int DiscreteLeakDetectSensor::readLeakValue(const std::string& filePath,
-                                            bool& valid)
+int DiscreteLeakDetectSensor::readLeakValue(const std::string& filePath)
 {
     std::ifstream file(filePath);
     int value = 1;
-    valid = file.is_open() && (file >> value);
-    return value;
-}
-
-void DiscreteLeakDetectSensor::updateLeakLatch()
-{
-    /* The latch is only touched once both the policy and a sensor reading are
-     * known. readLeakValue() reports NORMAL for an unreadable sysfs file, and
-     * acting on that would clear a latch while the leak state is unknown.
-     */
-    if (!leakPolicyPropsLoaded_ || !leakReadValid_)
+    if (file.is_open())
     {
-        return;
+        file >> value;
     }
-
-    writeLeakLatch(name,
-                   leakLevel == LeakLevel::LEAKAGE &&
-                       criticalReactionTriggersShutdown(),
-                   leakLatchWriteFailed_, discreteLeakLatchOwner);
+    return value;
 }
 
 int DiscreteLeakDetectSensor::getLeakInfo()
 {
-    auto leakVal = readLeakValue(sysfsPath + "/" + name, leakReadValid_);
+    auto leakVal = readLeakValue(sysfsPath + "/" + name);
     LeakLevel oldLeakLevel = leakLevel;
 
     if (leakVal == 1)
@@ -249,8 +229,6 @@ int DiscreteLeakDetectSensor::getLeakInfo()
         opStateInterface->set_property("State",
                                        getLeakLevelStateString(leakLevel));
     }
-
-    updateLeakLatch();
 
     if (oldLeakLevel != leakLevel)
     {
@@ -712,7 +690,6 @@ void DiscreteLeakDetectSensor::applyPolicyConfigMap(
               << "\" (CriticalReactionType / ReactionDelaySeconds)\n";
 
     leakPolicyPropsLoaded_ = true;
-    updateLeakLatch();
 
     if (leakLevel == LeakLevel::LEAKAGE && criticalReactionTriggersShutdown())
     {
