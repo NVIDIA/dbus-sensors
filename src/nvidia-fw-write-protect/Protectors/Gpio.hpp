@@ -5,7 +5,7 @@
 #include <sdbusplus/async.hpp>
 
 #include <chrono>
-#include <memory>
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <utility>
@@ -30,7 +30,9 @@ struct GpioConfig
  * @brief Protector implementation backed by a GPIO line.
  *
  * Two modes of operation:
- *  - **Edge mode** (default) — monitors edge events via fdio.
+ *  - **Edge mode** (default) — monitors edge events via fdio.  The fd is
+ *    only registered with the event loop while changed() is waiting on it;
+ *    edges that arrive in between stay queued in the kernel.
  *  - **Poll mode** — periodically reads the line value at a configured
  *    interval.  Used for GPIO lines that do not support edge interrupts.
  *    Activated when @c GpioConfig::pollInterval is set.
@@ -46,11 +48,13 @@ class Gpio : public Protector
     GpioConfig config;
     gpiod::line line = {};
     std::optional<bool> lastValue = {};
-    std::unique_ptr<sdbusplus::async::fdio> fdio = nullptr;
 
     static constexpr auto acquireLineRetryInterval =
         std::chrono::milliseconds(5000);
     static constexpr auto pollGpioChangedTimeout = std::chrono::minutes(2);
+    /// Upper bound on queued edge events discarded per changed() call, so a
+    /// chattering line cannot hold the caller in the drain loop.
+    static constexpr size_t maxDrainedEvents = 64;
 
     explicit Gpio(sdbusplus::async::context& ctx, const GpioConfig& config) :
         ctx(&ctx), config(config)
@@ -58,6 +62,7 @@ class Gpio : public Protector
 
     void teardown();
     auto acquire() -> bool;
+    void drainEvents();
 
     auto getWithRecovery() -> sdbusplus::async::task<Result<bool>>;
 
@@ -67,8 +72,7 @@ class Gpio : public Protector
 
     Gpio(Gpio&& other) noexcept :
         ctx(std::exchange(other.ctx, nullptr)), config(std::move(other.config)),
-        line(std::move(other.line)), lastValue(std::move(other.lastValue)),
-        fdio(std::move(other.fdio))
+        line(std::move(other.line)), lastValue(std::move(other.lastValue))
     {
         other.line.reset();
     }
@@ -82,7 +86,6 @@ class Gpio : public Protector
             config = std::move(other.config);
             line = std::move(other.line);
             lastValue = std::move(other.lastValue);
-            fdio = std::move(other.fdio);
             other.line.reset();
         }
         return *this;
@@ -98,7 +101,7 @@ class Gpio : public Protector
      *
      * Locates the named GPIO line, retrying indefinitely until found or
      * cancelled via stop token.  In edge mode, requests the line for
-     * both-edge events and creates an fdio watcher.  In poll mode (when
+     * both-edge events.  In poll mode (when
      * @c config.pollInterval is set), requests the line as input only.
      *
      * @param ctx    The sdbusplus async context.

@@ -71,23 +71,12 @@ auto Gpio::acquire() -> bool
         return false;
     }
 
-    int lineFd = tempLine.event_get_fd();
-    if (lineFd < 0)
-    {
-        warning("Failed to get event fd for GPIO line {GPIO}", "GPIO",
-                config.lineName);
-        tempLine.release();
-        return false;
-    }
-
-    fdio = std::make_unique<sdbusplus::async::fdio>(*ctx, lineFd);
     line = std::move(tempLine);
     return true;
 }
 
 void Gpio::teardown()
 {
-    fdio.reset();
     if (line)
     {
         if (line.is_requested())
@@ -174,21 +163,45 @@ auto Gpio::get() -> sdbusplus::async::task<Result<bool>>
     co_return res;
 }
 
-auto Gpio::changed() -> sdbusplus::async::task<Result<bool>>
+void Gpio::drainEvents()
 {
-    if (fdio)
+    try
     {
-        // fdio mode: wait for line changed event sent by the kernel.
-        // If the chip was removed, fdio->next() returns (POLLERR) and
-        // event_read() throws. Discard the error and fall through to
-        // get(), whose recovery loop will teardown/reacquire the line.
-        co_await fdio->next();
-        try
+        for (size_t i = 0; i < maxDrainedEvents &&
+                           line.event_wait(std::chrono::nanoseconds(0));
+             ++i)
         {
             line.event_read();
         }
-        catch (const std::system_error&)
-        {}
+    }
+    catch (const std::exception&)
+    {}
+}
+
+auto Gpio::changed() -> sdbusplus::async::task<Result<bool>>
+{
+    if (!config.isPolled())
+    {
+        // Edge mode: wait for a line event sent by the kernel.
+        //
+        // The fd is level-triggered in the event loop and fdio ignores
+        // wake-ups while nobody is awaiting it, so a watcher left registered
+        // with an unread event busy-spins the loop.  Register the fd only
+        // for the duration of the wait; edges arriving while the caller is
+        // not in changed() stay queued in the kernel and complete the next
+        // wait immediately.
+        //
+        // The watcher must be gone before get() runs: its recovery path
+        // releases the line, which closes the fd.
+        {
+            sdbusplus::async::fdio watcher(*ctx, line.event_get_fd());
+            co_await watcher.next();
+        }
+
+        // Discard every queued event so a burst of edges is handled once.
+        // If the chip was removed the wake-up was POLLERR and reading
+        // throws; get()'s recovery loop will teardown/reacquire the line.
+        drainEvents();
         co_return co_await get();
     }
 
