@@ -193,9 +193,25 @@ auto Gpio::changed() -> sdbusplus::async::task<Result<bool>>
         //
         // The watcher must be gone before get() runs: its recovery path
         // releases the line, which closes the fd.
+        bool watching = true;
+        try
         {
             sdbusplus::async::fdio watcher(*ctx, line.event_get_fd());
             co_await watcher.next();
+        }
+        catch (const std::exception& e)
+        {
+            warning("Failed waiting for edge on GPIO line {LINE}: {ERROR}",
+                    "LINE", config.lineName, "ERROR", e.what());
+            watching = false;
+        }
+
+        if (!watching)
+        {
+            // No edge events available: degrade to a slow re-read of the
+            // line rather than losing the source.
+            co_await sdbusplus::async::sleep_for(*ctx,
+                                                 acquireLineRetryInterval);
         }
 
         // Discard every queued event so a burst of edges is handled once.
