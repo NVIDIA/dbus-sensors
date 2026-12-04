@@ -193,32 +193,51 @@ auto Gpio::changed() -> sdbusplus::async::task<Result<bool>>
         //
         // The watcher must be gone before get() runs: its recovery path
         // releases the line, which closes the fd.
-        bool watching = true;
-        try
+        auto token = co_await stdexec::get_stop_token();
+
+        // Copy the last read value since Gpio::get() updates it for
+        // successful reads.
+        std::optional<bool> cur = lastValue;
+
+        while (!token.stop_requested())
         {
-            sdbusplus::async::fdio watcher(*ctx, line.event_get_fd());
-            co_await watcher.next();
-        }
-        catch (const std::exception& e)
-        {
-            warning("Failed waiting for edge on GPIO line {LINE}: {ERROR}",
-                    "LINE", config.lineName, "ERROR", e.what());
-            watching = false;
+            bool watching = true;
+            try
+            {
+                sdbusplus::async::fdio watcher(*ctx, line.event_get_fd());
+                co_await watcher.next();
+            }
+            catch (const std::exception& e)
+            {
+                warning("Failed waiting for edge on GPIO line {LINE}: {ERROR}",
+                        "LINE", config.lineName, "ERROR", e.what());
+                watching = false;
+            }
+
+            if (!watching)
+            {
+                // No edge events available: degrade to a slow re-read of
+                // the line rather than losing the source.
+                co_await sdbusplus::async::sleep_for(*ctx,
+                                                     acquireLineRetryInterval);
+            }
+
+            // Discard every queued event so a burst of edges is handled
+            // once.  If the chip was removed the wake-up was POLLERR and
+            // reading throws; get()'s recovery loop will teardown/reacquire
+            // the line.
+            drainEvents();
+
+            // An edge does not imply a new level (a glitch returns to where
+            // it started), so only report errors and real changes.
+            Result<bool> value = co_await get();
+            if (!value || !cur || *cur != *value)
+            {
+                co_return value;
+            }
         }
 
-        if (!watching)
-        {
-            // No edge events available: degrade to a slow re-read of the
-            // line rather than losing the source.
-            co_await sdbusplus::async::sleep_for(*ctx,
-                                                 acquireLineRetryInterval);
-        }
-
-        // Discard every queued event so a burst of edges is handled once.
-        // If the chip was removed the wake-up was POLLERR and reading
-        // throws; get()'s recovery loop will teardown/reacquire the line.
-        drainEvents();
-        co_return co_await get();
+        co_return std::unexpected(Error::Aborted);
     }
 
     // Poll mode: sleep and re-read until the value differs from current.
