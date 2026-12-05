@@ -6,6 +6,7 @@
 #include <bitset>
 #include <chrono>
 #include <exception>
+#include <stdexcept>
 #include <system_error>
 
 PHOSPHOR_LOG2_USING;
@@ -174,8 +175,12 @@ void Gpio::drainEvents()
             line.event_read();
         }
     }
-    catch (const std::exception&)
-    {}
+    catch (const std::system_error&)
+    {
+        // libgpiod reports I/O failures (e.g. ENODEV once the chip is gone)
+        // as std::system_error.  The caller re-reads the line next, which
+        // handles them.
+    }
 }
 
 auto Gpio::changed() -> sdbusplus::async::task<Result<bool>>
@@ -207,8 +212,12 @@ auto Gpio::changed() -> sdbusplus::async::task<Result<bool>>
                 sdbusplus::async::fdio watcher(*ctx, line.event_get_fd());
                 co_await watcher.next();
             }
-            catch (const std::exception& e)
+            catch (const std::runtime_error& e)
             {
+                // Expected failures only: libgpiod throws std::system_error
+                // when the event fd is unavailable and fdio throws
+                // std::runtime_error when it cannot register the fd.
+                // Anything else is a bug and must propagate.
                 warning("Failed waiting for edge on GPIO line {LINE}: {ERROR}",
                         "LINE", config.lineName, "ERROR", e.what());
                 watching = false;
