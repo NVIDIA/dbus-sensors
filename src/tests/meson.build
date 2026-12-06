@@ -74,3 +74,21 @@ test(
         include_directories: '../nvidia-fw-write-protect',
     ),
 )
+
+# The stubs directory comes first on the include path so that its gpiod.hpp
+# and AsyncSet.hpp replace libgpiod and the com.nvidia.Async D-Bus bindings.
+test(
+    'test_write_protect_gpio',
+    executable(
+        'test_write_protect_gpio',
+        '../nvidia-fw-write-protect/Protectors/Gpio.cpp',
+        'test_WriteProtectGpio.cpp',
+        dependencies: [ut_deps_list, dependency('libsystemd')],
+        implicit_include_directories: false,
+        include_directories: [
+            'write-protect-stubs',
+            '../nvidia-fw-write-protect',
+        ],
+    ),
+    timeout: 60,
+)
