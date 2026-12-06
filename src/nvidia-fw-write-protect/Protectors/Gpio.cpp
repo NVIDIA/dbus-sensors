@@ -1,13 +1,20 @@
 #include "Gpio.hpp"
 
+#include "Error.hpp"
+
+#include <gpiod.hpp>
 #include <phosphor-logging/lg2.hpp>
 #include <sdbusplus/async.hpp>
 
 #include <bitset>
 #include <chrono>
+#include <cstddef>
 #include <exception>
+#include <expected>
+#include <optional>
 #include <stdexcept>
 #include <system_error>
+#include <utility>
 
 PHOSPHOR_LOG2_USING;
 
@@ -38,7 +45,7 @@ auto Gpio::acquire() -> bool
     std::bitset<32> flags =
         config.activeLow ? gpiod::line_request::FLAG_ACTIVE_LOW : 0;
 
-    if (config.isPolled())
+    if (config.pollInterval)
     {
         // poll mode
         try
@@ -91,6 +98,10 @@ void Gpio::teardown()
 auto Gpio::create(sdbusplus::async::context& ctx, const GpioConfig& config)
     -> sdbusplus::async::task<std::optional<Gpio>>
 {
+    // Two suppressions apply to every get_stop_token() below: stdexec is
+    // only reachable through <sdbusplus/async.hpp>, and the analyzer wrongly
+    // believes the task context is uninitialized (see STDEXEC_ASSERT).
+    // NOLINTNEXTLINE(misc-include-cleaner,clang-analyzer-core.uninitialized.Branch)
     auto token = co_await stdexec::get_stop_token();
     auto gpio = Gpio(ctx, config);
 
@@ -112,15 +123,18 @@ auto Gpio::set([[maybe_unused]] bool value)
     co_return std::unexpected(Error::Unsupported);
 }
 
-auto Gpio::getWithRecovery() -> sdbusplus::async::task<Result<bool>>
+auto Gpio::get() -> sdbusplus::async::task<Result<bool>>
 {
+    // NOLINTNEXTLINE(misc-include-cleaner,clang-analyzer-core.uninitialized.Branch)
     auto token = co_await stdexec::get_stop_token();
     while (!token.stop_requested())
     {
         std::error_code ec;
         try
         {
-            co_return bool(line.get_value());
+            const bool value = line.get_value() != 0;
+            lastValue = value;
+            co_return value;
         }
         catch (const std::system_error& e)
         {
@@ -154,16 +168,6 @@ auto Gpio::getWithRecovery() -> sdbusplus::async::task<Result<bool>>
     co_return std::unexpected(error);
 }
 
-auto Gpio::get() -> sdbusplus::async::task<Result<bool>>
-{
-    Result<bool> res = co_await getWithRecovery();
-    if (res)
-    {
-        lastValue = *res;
-    }
-    co_return res;
-}
-
 void Gpio::drainEvents()
 {
     try
@@ -175,17 +179,19 @@ void Gpio::drainEvents()
             line.event_read();
         }
     }
-    catch (const std::system_error&)
+    catch (const std::system_error& e)
     {
         // libgpiod reports I/O failures (e.g. ENODEV once the chip is gone)
         // as std::system_error.  The caller re-reads the line next, which
         // handles them.
+        debug("Failed draining events on GPIO line {LINE}: {ERROR}", "LINE",
+              config.lineName, "ERROR", e.what());
     }
 }
 
 auto Gpio::changed() -> sdbusplus::async::task<Result<bool>>
 {
-    if (!config.isPolled())
+    if (!config.pollInterval)
     {
         // Edge mode: wait for a line event sent by the kernel.
         //
@@ -198,6 +204,7 @@ auto Gpio::changed() -> sdbusplus::async::task<Result<bool>>
         //
         // The watcher must be gone before get() runs: its recovery path
         // releases the line, which closes the fd.
+        // NOLINTNEXTLINE(misc-include-cleaner,clang-analyzer-core.uninitialized.Branch)
         auto token = co_await stdexec::get_stop_token();
 
         // Copy the last read value since Gpio::get() updates it for
@@ -250,6 +257,8 @@ auto Gpio::changed() -> sdbusplus::async::task<Result<bool>>
     }
 
     // Poll mode: sleep and re-read until the value differs from current.
+    const std::chrono::milliseconds pollInterval = *config.pollInterval;
+    // NOLINTNEXTLINE(misc-include-cleaner,clang-analyzer-core.uninitialized.Branch)
     auto token = co_await stdexec::get_stop_token();
 
     // Deadline for successfully reading the GPIO line once
@@ -289,7 +298,7 @@ auto Gpio::changed() -> sdbusplus::async::task<Result<bool>>
             }
         }
 
-        co_await sdbusplus::async::sleep_for(*ctx, *config.pollInterval);
+        co_await sdbusplus::async::sleep_for(*ctx, pollInterval);
     }
 
     co_return std::unexpected(Error::Aborted);

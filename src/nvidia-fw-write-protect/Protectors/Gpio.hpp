@@ -46,8 +46,8 @@ class Gpio : public Protector
 {
     sdbusplus::async::context* ctx;
     GpioConfig config;
-    gpiod::line line = {};
-    std::optional<bool> lastValue = {};
+    gpiod::line line;
+    std::optional<bool> lastValue;
 
     static constexpr auto acquireLineRetryInterval =
         std::chrono::milliseconds(5000);
@@ -64,15 +64,13 @@ class Gpio : public Protector
     auto acquire() -> bool;
     void drainEvents();
 
-    auto getWithRecovery() -> sdbusplus::async::task<Result<bool>>;
-
   public:
     Gpio(const Gpio&) = delete;
     Gpio& operator=(const Gpio&) = delete;
 
     Gpio(Gpio&& other) noexcept :
         ctx(std::exchange(other.ctx, nullptr)), config(std::move(other.config)),
-        line(std::move(other.line)), lastValue(std::move(other.lastValue))
+        line(std::move(other.line)), lastValue(other.lastValue)
     {
         other.line.reset();
     }
@@ -85,7 +83,7 @@ class Gpio : public Protector
             ctx = std::exchange(other.ctx, nullptr);
             config = std::move(other.config);
             line = std::move(other.line);
-            lastValue = std::move(other.lastValue);
+            lastValue = other.lastValue;
             other.line.reset();
         }
         return *this;
