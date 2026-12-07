@@ -66,6 +66,18 @@ test(
     ),
 )
 
+test(
+    'test_openocd_launcher',
+    executable(
+        'test_openocd_launcher',
+        '../OpenOCDLauncher.cpp',
+        'test_OpenOCDLauncher.cpp',
+        dependencies: ut_deps_list,
+        implicit_include_directories: false,
+        include_directories: src_inc,
+    ),
+)
+
 if get_option('mctp').allowed()
     libusb_dep = dependency('libusb-1.0')
 

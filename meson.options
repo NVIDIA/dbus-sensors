@@ -259,6 +259,12 @@ option(
     description: 'Enable OpenOCD port forward control service.',
 )
 option(
+    'openocd-launcher',
+    type: 'feature',
+    value: 'disabled',
+    description: 'Enable openocd-launcher, which starts OpenOCD with the board file matching the FRUs and CPUs.',
+)
+option(
     'nvidia-fw-write-protect',
     type: 'feature',
     value: 'disabled',

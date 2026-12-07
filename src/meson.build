@@ -325,6 +325,17 @@ if get_option('openocd-port-forward').allowed()
     )
 endif
 
+if get_option('openocd-launcher').allowed()
+    executable(
+        'openocd-launcher',
+        ['OpenOCDLauncherMain.cpp', 'OpenOCDLauncher.cpp'],
+        dependencies: [phosphor_logging_dep, sdbusplus],
+        implicit_include_directories: false,
+        install: true,
+        install_dir: get_option('libexecdir') / 'dbus-sensors',
+    )
+endif
+
 subdir('adc')
 subdir('cable-monitor')
 subdir('exit-air')
