@@ -402,19 +402,16 @@ class OpenOCDPortForwardService
     OpenOCDPortForwardService& operator=(OpenOCDPortForwardService&&) = delete;
 
   private:
-    int onEnabledSet(const bool& requested, bool& current)
+    bool onEnabledSet(const bool& requested, bool& current)
     {
         if (requested == current)
         {
-            return 0;
+            return true;
         }
-        if (!setEnabled(requested))
-        {
-            current = enabled;
-            return 0;
-        }
+
+        const bool success = setEnabled(requested);
         current = enabled;
-        return 1;
+        return success;
     }
 
     bool onEnabledGet(bool& current)
