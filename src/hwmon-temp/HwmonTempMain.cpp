@@ -446,9 +446,11 @@ void createSensors(
                 }
                 std::string sensorName =
                     std::get<std::string>(findSensorName->second);
-                // on rescans, only update sensors we were signaled by
+                // on rescans, only update sensors we were signaled by; an
+                // entry stays null when Labels exclude its channel
                 auto findSensor = sensors.find(sensorName);
-                if (!firstScan && findSensor != sensors.end())
+                if (!firstScan && findSensor != sensors.end() &&
+                    findSensor->second != nullptr)
                 {
                     bool found = false;
                     auto it = sensorsChanged->begin();

@@ -40,6 +40,17 @@ test(
 )
 
 test(
+    'test_device_mgmt',
+    executable(
+        'test_device_mgmt',
+        'test_DeviceMgmt.cpp',
+        dependencies: ut_deps_list,
+        implicit_include_directories: false,
+        include_directories: src_inc,
+    ),
+)
+
+test(
     'test_ipmb',
     executable(
         'test_ipmb',

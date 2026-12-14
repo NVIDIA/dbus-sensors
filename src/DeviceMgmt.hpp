@@ -77,6 +77,47 @@ inline size_t sensorNameFind(const std::string& fullName,
         .find(boost::replace_all_copy(partialName, " ", "_"));
 }
 
+// Returns the active sensor of a device configuration, or null if it has none.
+// Name, Name1, Name2, ... are checked in order, since Name can be a placeholder
+// for a channel that Labels exclude. For each, only the first matching sensor
+// is checked. Name matches as a substring, NameN only by the exact name.
+template <class T>
+std::shared_ptr<T> findActiveSensor(
+    const boost::container::flat_map<std::string, std::shared_ptr<T>>& sensors,
+    const SensorBaseConfigMap& cfg)
+{
+    for (size_t i = 0;; i++)
+    {
+        auto findName = cfg.find(i == 0 ? "Name" : "Name" + std::to_string(i));
+        if (findName == cfg.end())
+        {
+            break;
+        }
+        const auto* channelName = std::get_if<std::string>(&findName->second);
+        if (channelName == nullptr)
+        {
+            continue;
+        }
+        for (const auto& [sensorName, sensor] : sensors)
+        {
+            size_t pos = sensorNameFind(sensorName, *channelName);
+            bool matches =
+                i == 0 ? pos != std::string::npos
+                       : pos == 0 && sensorName.size() == channelName->size();
+            if (!matches)
+            {
+                continue;
+            }
+            if (sensor != nullptr && sensor->isActive())
+            {
+                return sensor;
+            }
+            break;
+        }
+    }
+    return nullptr;
+}
+
 // returns a {path: <I2CDevice, is_new>} map.  is_new indicates if the I2CDevice
 // is newly instantiated by this call (true) or was already there (false).
 template <class T>
@@ -116,17 +157,8 @@ boost::container::flat_map<std::string,
                 continue;
             }
 
-            std::shared_ptr<T> findSensor(nullptr);
-            for (const auto& sensor : sensors)
-            {
-                if (sensorNameFind(sensor.first, *sensorName) !=
-                    std::string::npos)
-                {
-                    findSensor = sensor.second;
-                    break;
-                }
-            }
-            if (findSensor != nullptr && findSensor->isActive())
+            std::shared_ptr<T> findSensor = findActiveSensor(sensors, cfg);
+            if (findSensor != nullptr)
             {
                 devices.emplace(
                     path.str,
